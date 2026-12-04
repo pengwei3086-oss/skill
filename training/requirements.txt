@@ -1,0 +1,18 @@
+# 训练模块依赖清单（Step1 实测：Windows + CPython 3.13.14）
+#
+# 安装依赖：
+#   python -m pip install -r training/requirements.txt
+# 安装浏览器（Playwright 自带 Chromium，不装就没有浏览器可用）：
+#   python -m playwright install chromium
+#
+# 实测版本：openpyxl 3.1.5 / playwright 1.65.2 / Chromium 1255
+# （Chrome for Testing 159.0.8154.6，位于 %LOCALAPPDATA%\ms-playwright\chromium-1255）
+
+openpyxl==3.1.5
+playwright==1.65.2
+
+# 可选：仅在启用 LLM 规划（设置 LLM_API_KEY）时需要。
+# 未安装时程序自动回退规则规划，不会因此崩溃。
+# 当前 analyzer 使用 client.chat.completions 接口，按 1.x 验证；
+# 上游最新版为 3.60.0，未验证兼容性，暂不放开上限。
+# openai>=1.40,<2

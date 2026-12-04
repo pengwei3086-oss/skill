@@ -1,0 +1,23 @@
+# Generated state and local credentials must stay out of this repository.
+**/__pycache__/
+*.py[cod]
+.venv/
+venv/
+training/output/
+.env
+.env.*
+!.env.example
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.xlsx
+*.xls
+*.docx
+*.zip
+.DS_Store
+.pytest_cache/
+.coverage
+htmlcov/

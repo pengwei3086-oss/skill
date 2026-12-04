@@ -1,0 +1,4 @@
+interface:
+  display_name: "文件分享训练与验收"
+  short_description: "验收文件分享训练代码，运行隔离回归和真实回放，汇总结果及证据"
+  default_prompt: "使用 $file-share-training 验收当前项目，运行隔离测试并汇总失败项、可调用入口与交接产物。"

@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>Step3 基础样例：隐藏输入框 / 同名按钮 / 异步控件 / Cookie 浮层</title>
+  <style>
+    body { font-family: sans-serif; margin: 24px; }
+    #file-hidden { display: none; }
+    form { margin: 12px 0; padding: 8px; border: 1px solid #ddd; }
+    #cookie-banner { position: fixed; left: 0; right: 0; bottom: 0; padding: 16px; background: #222; color: #fff; }
+  </style>
+</head>
+<body>
+  <h1>基础样例</h1>
+
+  <form id="form-a">
+    <label for="note">说明</label>
+    <input type="text" id="note" name="note" placeholder="输入说明">
+    <button type="submit" name="send">提交</button>
+  </form>
+
+  <form id="form-b">
+    <button type="submit" name="send">提交</button>
+  </form>
+
+  <section id="uploader">
+    <input type="file" id="file-hidden" name="file">
+    <button type="button" id="pick">选择文件</button>
+  </section>
+
+  <!-- 同级同类按钮且无 id：必须靠 scoped nth-of-type 才能唯一 -->
+  <div id="toolbar">
+    <button type="button" data-role="cancel">取消</button>
+    <button type="button" data-role="apply">应用</button>
+  </div>
+  <div id="toolbar-status"></div>
+
+  <div id="late-slot"></div>
+
+  <button type="button" id="noop">无效按钮</button>
+
+  <div id="cookie-banner" class="cookie-consent">
+    <span>本站使用 Cookie 改善体验。</span>
+    <button type="button" id="cookie-accept">接受全部</button>
+  </div>
+
+  <script>
+    document.querySelector('#toolbar [data-role="apply"]').addEventListener('click', function () {
+      document.getElementById('toolbar-status').textContent = '已应用';
+    });
+
+    setTimeout(function () {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.id = 'async-btn';
+      btn.textContent = '异步出现的按钮';
+      document.getElementById('late-slot').appendChild(btn);
+    }, 700);
+
+    document.getElementById('pick').addEventListener('click', function () {
+      document.getElementById('file-hidden').click();
+    });
+    document.getElementById('cookie-accept').addEventListener('click', function () {
+      document.getElementById('cookie-banner').remove();
+    });
+    document.getElementById('noop').addEventListener('click', function () { /* 故意什么都不做 */ });
+    document.querySelectorAll('form').forEach(function (f) {
+      f.addEventListener('submit', function (e) { e.preventDefault(); });
+    });
+  </script>
+</body>
+</html>

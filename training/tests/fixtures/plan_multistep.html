@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Multi-step upload</title></head>
+<body>
+  <h1>Two-step upload</h1>
+  <input type="file" id="file" name="file">
+  <button type="button" id="start-upload" style="display:none">Start upload</button>
+  <script>
+    document.getElementById('file').addEventListener('change', function () {
+      document.getElementById('start-upload').style.display = 'inline-block';
+    });
+  </script>
+</body>
+</html>

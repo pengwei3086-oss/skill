@@ -1,0 +1,80 @@
+[
+  {
+    "id": "F01",
+    "priority": "P1",
+    "finding": "`verify_all._load_pair` 收集了 NOT_VERIFIED/INVALID 问题，却仍返回非空信息字典；run_case 用 bool(dict) 判成功，generated 和 stale 在 offline 被写为 ready。在线会继续尝试，虽回放层通常拒绝，但验收前置结果已失真",
+    "recommendation": "为每张表返回明确 executable 标志，校验 status、结构及类型；有问题不得计就绪，在线不得启动动作。`test_verifier_rejects_generated_and_stale_sequences` 转绿"
+  },
+  {
+    "id": "F02",
+    "priority": "P1",
+    "finding": "`runlog.mask_url` 直接保留 parts.netloc，`https://user:password@host/...` 的用户名和密码进入日志。当前 loader 也允许 userinfo，故不是不可触达的假设",
+    "recommendation": "用 hostname 和经验证 port 重建主机部分，移除 userinfo；增加带代理凭据及百分号编码等样例。`test_log_redaction_removes_url_userinfo` 转绿"
+  },
+  {
+    "id": "F03",
+    "priority": "P1",
+    "finding": "`_save_dir_for` 接受任意 save_to 字符串或其他变量路径，次序表可将下载写出本次目录；函数注释“只允许 DOWNLOAD_DIR”与实际分支不符",
+    "recommendation": "将 save_to 限定为 DOWNLOAD_DIR 或显式受控子目录，resolve 后检查包含关系并处理符号链接。规划和执行两层拒绝越界；默认公开调用不接受不可信手写 JSON"
+  },
+  {
+    "id": "F04",
+    "priority": "P1",
+    "finding": "`_norm_url` 把路径和查询整体小写，`_match_service` 精确未命中还按域名回退；同域不同入口可能被归到错误服务，报告针对 A、实际回放 B",
+    "recommendation": "仅规范化 scheme/hostname 和默认端口，保留路径/query 大小写；默认用完整规范化入口精确关联，别名仅由明确映射允许。新工作流已拒绝歧义并预审精确入口，原 verify 仍待修"
+  },
+  {
+    "id": "F05",
+    "priority": "P2",
+    "finding": "coverage_rate 用含 repeat 的执行次数除清单 URL 数，一站重复两次可得 200%",
+    "recommendation": "覆盖率用已执行独立 URL 数，尝试成功率另算；明确 selected scope 与完整清单分母，保留重复次数。独立契约样例 2.0 应变 1.0"
+  },
+  {
+    "id": "F06",
+    "priority": "P2",
+    "finding": "offline JSON/Markdown 只统计 3 个静态检查，但 CSV 写 8 项并将未执行网络项计入分母，三个导出互相矛盾",
+    "recommendation": "三种导出复用同一 visible_checks 函数；为未执行项设置单独状态，不当作失败。独立 CSV/JSON 分母一致性测试转绿"
+  },
+  {
+    "id": "F07",
+    "priority": "P2",
+    "finding": "main 仅 counts.failed 决定退出码；全部跳过、没有任何可执行用例、offline blocked 仍可返回 0，自动门禁误当验收成功",
+    "recommendation": "明确通过/失败/未充分测试，提供严格门禁：无就绪/无执行或阻塞时返回非零；业务允许跳过时仍在状态中标 incomplete，不能报告 pass。新入口额外检查在线无执行及跳过"
+  },
+  {
+    "id": "F08",
+    "priority": "P2",
+    "finding": "verify 宣称输入不改动，却调用 store.init_db，既可迁移旧库也会覆写 schema_meta；独立样例证明 offline 可改源库指纹",
+    "recommendation": "离线使用只读连接验证已有 schema；在线默认 SQLite backup 隔离运行，明确需要写回的模式。源库只读不应自动迁移；新工作流已采用快照隔离"
+  },
+  {
+    "id": "F09",
+    "priority": "P2",
+    "finding": "verify_file 在比较哈希前一律拒绝 HTML，原文件就是合法 HTML 时即使字节和 SHA-256 完全一致仍失败",
+    "recommendation": "先验证受信原始文件的哈希；准确匹配时支持原始 HTML 文件，错误响应仍因哈希不符被拒。若产品只支持文本探针，则显式声明支持格式并限制入口，不把通用 file_path 能力宣传为任意文件"
+  },
+  {
+    "id": "F10",
+    "priority": "P2",
+    "finding": "OperationSequence.problems 未检查 schema_version，999 版本按 v2 执行语义被无声接受",
+    "recommendation": "统一解析和执行时拒绝不支持的版本，或实现显式迁移；新入口只接受当前版本，旧加载器仍需修复"
+  },
+  {
+    "id": "F11",
+    "priority": "P2",
+    "finding": "full/execute/download/重训不会使用模型，plan 后 --plan 仅 execute 接受，full 明确拒绝。对规则无法应对站点，无法用一条 full 命令完成任务原设想的 LLM 辅助训练",
+    "recommendation": "为 train_upload/train_download 注入统一规划器，full 支持已校验计划或多轮候选规划；沿用预算和校验，replay 仍不调用模型。增加模型模拟到 full 的完整集成测试，再做有明确预算的供应商 smoke"
+  },
+  {
+    "id": "F12",
+    "priority": "P2",
+    "finding": "并发 selftest 用模拟 worker，未覆盖真实多浏览器 + SQLite 同写；train 的单站 llm_calls 由全局调用数前后差计算，并行时可能互相计入",
+    "recommendation": "用任务局部调用计数或 contextvars，增加并发实际浏览器本地流程与故障隔离测试，合计与全局总量对账；审查 hard kill、数据库锁及恢复情况"
+  },
+  {
+    "id": "F13",
+    "priority": "P3",
+    "finding": "`_looks_like_html` 虽只用前 512 字节，实际先 read_bytes 读全文件；直接下载 response.body 也整包载入",
+    "recommendation": "头部读取用 open/read(512)，大文件采用受限流式读取；增加文件大小与可用空间限制，声明当前默认仅小探针实测"
+  }
+]

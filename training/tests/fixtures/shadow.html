@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="utf-8"><title>开放 Shadow DOM</title></head>
+<body>
+  <h1>Shadow DOM 样例</h1>
+  <div id="shadow-host"></div>
+  <script>
+    var host = document.getElementById('shadow-host');
+    var root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = [
+      '<style>input{display:none}</style>',
+      '<input type="file" id="shadow-file" name="shadow">',
+      '<button type="button" id="shadow-btn">上传</button>'
+    ].join('');
+  </script>
+</body>
+</html>

@@ -1,0 +1,2240 @@
+"""Step5：通用动作执行器与真实上传训练。
+
+职责边界：
+
+- **执行器**（``execute_sequence``）只负责「按次序表动作 + 校验条件 + 记录日志」，
+  不判断站点是否真的托管了文件。任何一步失败都返回失败，绝不把「点了按钮」当成成功。
+- **上传训练**（``train_upload``）负责：生成/加载测试文件 → 规划 → 执行 → 提取分享链接
+  → 在**新的隔离上下文**里验证链接 → 分类存储形态 → 写 ``runs`` / ``artifacts`` / ``observations``。
+- 上传成功**不等于**次序表 ``verified``：只有 Step6 下载并用哈希核对后才可以标记。
+- 需要账号、验证码、付费或 P2P 在线发送的流程单独分类记录，不让整批任务崩溃。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urljoin, urlsplit, urlunsplit
+
+from training.config import CONFIG
+from training.errors import (
+    ActionValidationError,
+    AmbiguousLocatorError,
+    BrowserError,
+    ConditionTimeout,
+    DownloadError,
+    HashMismatchError,
+    InvalidDownloadError,
+    LinkConsumedError,
+    LinkNotFoundError,
+    LocatorNotFoundError,
+    NotImplementedStepError,
+    PlanValidationError,
+    SizeMismatchError,
+    TrainingError,
+    UnsupportedScenario,
+)
+from training.models import (
+    KNOWN_VARIABLES,
+    Condition,
+    MissingVariableError,
+    OperationSequence,
+    OperationStep,
+    render,
+)
+
+#: 测试文件前缀；文件名里带时间戳与随机标识，便于在分享页上核对
+TEST_FILE_PREFIX = "trainprobe"
+
+#: 测试文件上限：小体积，避免给站点造成负担
+MAX_TEST_FILE_BYTES = 256 * 1024
+
+#: 上传后等待分享链接出现的默认时长（毫秒）
+DEFAULT_LINK_WAIT_MS = 30_000
+
+#: 新上下文验证分享页的默认超时
+DEFAULT_SHARE_VERIFY_MS = 20_000
+
+#: 选择器类动作
+SELECTOR_ACTIONS = ("upload_file", "fill", "click", "select", "check")
+
+#: 站点存储形态（写入 artifacts.storage_policy）
+STORAGE_POLICIES = (
+    "anonymous_hosted",
+    "p2p_sender_online",
+    "requires_auth",
+    "captcha_required",
+    "payment_required",
+    "unknown",
+)
+
+
+# --------------------------------------------------------------------------- #
+# 测试文件
+# --------------------------------------------------------------------------- #
+@dataclass
+class TestFile:
+    """本次上传使用的测试文件及其指纹。"""
+
+    path: str
+    filename: str
+    size_bytes: int
+    sha256: str
+    token: str
+    generated: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "path": self.path,
+            "filename": self.filename,
+            "size_bytes": self.size_bytes,
+            "sha256": self.sha256,
+            "token": self.token,
+            "generated": self.generated,
+        }
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def make_test_file(
+    directory: str | Path,
+    *,
+    token: str = "",
+    target_bytes: int = 2048,
+) -> TestFile:
+    """生成一个不含敏感信息的小型测试文件。
+
+    文件名带唯一标识（时间戳 + 随机串），内容是可读说明 + 确定性填充，
+    既方便在分享页上肉眼核对，也方便用 SHA-256 做下载一致性校验。
+    """
+    token = token or uuid.uuid4().hex
+    target_bytes = max(512, min(int(target_bytes), MAX_TEST_FILE_BYTES))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    filename = f"{TEST_FILE_PREFIX}-{stamp}-{token[:8]}.txt"
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / filename
+
+    header = (
+        "TRAINING TEST FILE - NOT REAL DATA\n"
+        f"marker: {token}\n"
+        f"created: {datetime.now().isoformat(timespec='seconds')}\n"
+        "purpose: upload/download round-trip check for the training pipeline\n"
+        "content: deterministic filler below, safe to publish\n"
+        "---\n"
+    ).encode("utf-8")
+    filler_unit = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    filler = (filler_unit * ((target_bytes // len(filler_unit)) + 1)).encode("ascii")
+    payload = header + filler[: max(0, target_bytes - len(header))]
+    path.write_bytes(payload)
+
+    return TestFile(
+        path=str(path),
+        filename=filename,
+        size_bytes=path.stat().st_size,
+        sha256=_sha256_file(path),
+        token=token,
+        generated=True,
+    )
+
+
+def load_test_file(path: str | Path) -> TestFile:
+    """使用明确指定的测试文件；不存在或为空直接报错，不静默造一个替代品。"""
+    p = Path(path).expanduser()
+    if not p.is_file():
+        raise ActionValidationError(
+            f"指定的测试文件不存在: {p}",
+            "只接受本任务生成的文件或明确给出的现有文件",
+        )
+    if p.stat().st_size == 0:
+        raise ActionValidationError(f"测试文件为空: {p}", "空文件无法验证上传与下载")
+    if p.stat().st_size > MAX_TEST_FILE_BYTES:
+        raise ActionValidationError(
+            f"测试文件过大: {p.stat().st_size} 字节",
+            f"请控制在 {MAX_TEST_FILE_BYTES} 字节以内，避免给站点造成负担",
+        )
+    token = ""
+    try:
+        head = p.read_text(encoding="utf-8", errors="ignore")[:4096]
+        match = re.search(r"marker:\s*([0-9a-zA-Z_-]{6,})", head)
+        token = match.group(1) if match else ""
+    except Exception:
+        token = ""
+    return TestFile(
+        path=str(p.resolve()),
+        filename=p.name,
+        size_bytes=p.stat().st_size,
+        sha256=_sha256_file(p),
+        token=token,
+        generated=False,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 分享链接：采集、过滤、打分
+# --------------------------------------------------------------------------- #
+_AD_HOSTS = (
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "googletagmanager.com",
+    "gstatic.com",
+    "facebook.com",
+    "adservice.google.com",
+    "amazon-adsystem.com",
+    "taboola.com",
+    "outbrain.com",
+)
+
+#: 明显不是「文件分享落地页」的路径词
+_EXCLUDE_PATH_WORDS = (
+    "/help",
+    "/faq",
+    "/support",
+    "/terms",
+    "/privacy",
+    "/about",
+    "/contact",
+    "/login",
+    "/signin",
+    "/sign-in",
+    "/signup",
+    "/register",
+    "/pricing",
+    "/plans",
+    "/blog",
+    "/news",
+    "/docs",
+    "/advert",
+    "/ads/",
+    "/ad/",
+    "/cookie",
+)
+
+_TRACKER_PARAMS = ("utm_", "gclid", "fbclid", "yclid", "mc_cid", "mc_eid")
+
+#: 候选分享链接的最低分。低于此分的多是导航链接（/partners、/features）。
+MIN_SHARE_SCORE = 6
+
+#: 路径里出现这些片段，才认为「像分享/文件地址」
+_SHARE_PATH_RE = re.compile(r"/(?:d|s|f|file|files|share|shares|download|dl|u|view|v)/", re.I)
+
+_BARE_HOST_RE = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#].*)?$", re.I)
+_FILE_EXT_RE = re.compile(
+    r"\.(?:txt|bin|dat|zip|rar|7z|tar|gz|pdf|csv|json|xml|png|jpe?g|gif|webp|docx?|xlsx?|pptx?|mp4|mp3|wav)$",
+    re.I,
+)
+#: 资源类扩展名：出现在链接里只说明是页面素材（logo/样式/脚本），不是文件下载入口。
+_ASSET_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|webp|svg|ico|bmp|css|m?js|woff2?|ttf|otf|eot|map)$", re.I
+)
+
+_JS_EXTRACT = r"""() => {
+  const items = [];
+  const push = (raw, source) => {
+    if (raw === null || raw === undefined) return;
+    const v = String(raw).trim();
+    if (!v || v.length > 500) return;
+    items.push({raw: v, source: source});
+  };
+  document.querySelectorAll('a[href]').forEach(a => {
+    push(a.getAttribute('href'), 'anchor');
+    push(a.getAttribute('data-clipboard-text'), 'clipboard');
+  });
+  document.querySelectorAll('input, textarea').forEach(i => {
+    if (i.value) push(i.value, (i.readOnly || i.hasAttribute('readonly')) ? 'readonly_input' : 'input_value');
+  });
+  document.querySelectorAll('[data-url], [data-link], [data-share-url]').forEach(el => {
+    push(el.getAttribute('data-url') || el.getAttribute('data-link') || el.getAttribute('data-share-url'), 'data_attr');
+  });
+  const text = document.body ? (document.body.innerText || '') : '';
+  const re = /(https?:\/\/[^\s<>"'）)，。]+|\/\/[^\s<>"'）)，。]+)/g;
+  let m, n = 0;
+  while ((m = re.exec(text)) && n < 50) { push(m[1], 'text'); n++; }
+  return {url: location.href, title: document.title, items: items, text: text.slice(0, 20000)};
+}"""
+
+_JS_PAGE_SIGNALS = r"""() => {
+  const text = (document.body ? (document.body.innerText || '') : '').toLowerCase();
+  return {
+    url: location.href,
+    title: document.title,
+    text: text.slice(0, 20000),
+    password: !!document.querySelector('input[type=password]'),
+    captcha: !!document.querySelector(
+      'iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], ' +
+      '[class*="captcha"], [id*="captcha"], [data-sitekey]'
+    ),
+    download_links: Array.from(document.querySelectorAll('a[href]')).map(a => ({
+      href: a.href, download: a.hasAttribute('download'),
+      text: ((a.innerText || '') + '').trim().slice(0, 60)
+    })).slice(0, 60)
+  };
+}"""
+
+
+@dataclass
+class LinkCandidate:
+    """一条候选分享链接及其入选/排除理由。"""
+
+    url: str
+    source: str
+    raw: str
+    score: int = 0
+    reasons: list[str] = field(default_factory=list)
+    origin: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "url": self.url,
+            "source": self.source,
+            "raw": self.raw,
+            "score": self.score,
+            "reasons": list(self.reasons),
+            "origin": self.origin,
+        }
+
+
+def _normalize_url(url: str) -> str:
+    """小写化 host、去掉 fragment；根路径去掉多余尾斜杠，仅用于比较与去重。"""
+    parts = urlsplit(url)
+    path = parts.path or "/"
+    if path == "/":
+        path = ""
+    return urlunsplit(
+        (parts.scheme.lower(), parts.netloc.lower(), path, parts.query, "")
+    )
+
+
+def _same_url(a: str, b: str) -> bool:
+    return bool(a and b) and _normalize_url(a) == _normalize_url(b)
+
+
+def resolve_candidate(raw: str, base_url: str, *, source: str = "") -> str:
+    """把相对路径、无协议地址、协议相对地址统一解析成绝对 URL。
+
+    非 HTTP(S) 协议（``javascript:`` / ``blob:`` / ``data:`` / ``mailto:``）
+    一律返回空串，不进入候选。
+    """
+    value = (raw or "").strip().strip("\"'")
+    if not value:
+        return ""
+    low = value.lower()
+    if low.startswith(("javascript:", "blob:", "data:", "mailto:", "tel:", "about:", "#")):
+        return ""
+    if low.startswith("//"):
+        return f"{urlsplit(base_url).scheme or 'https'}:{value}"
+    if low.startswith(("http://", "https://")):
+        return value
+    if value.startswith("/"):
+        return urljoin(base_url, value)
+    # 无协议地址：example.com/path 或 127.0.0.1:8000/s/x，沿用当前页协议
+    if _BARE_HOST_RE.match(value) and ("/" in value or "?" in value):
+        scheme = urlsplit(base_url).scheme or "https"
+        return f"{scheme}://{value}"
+    # 纯相对路径：必须看起来真的是个地址（含 / 或 ?，且不含空白）。
+    # 只读框/剪贴板里也常是「Download」「复制链接」这类文案，不能直接拼成 URL。
+    if re.search(r"[/?]", value) and not re.search(r"\s", value):
+        if source in ("anchor", "readonly_input", "input_value", "data_attr", "clipboard"):
+            return urljoin(base_url, value)
+    return ""
+
+
+def _exclusion_reason(url: str, entry_url: str) -> str:
+    parts = urlsplit(url)
+    if parts.scheme not in ("http", "https"):
+        return "非 HTTP(S) 协议"
+    host = parts.netloc.lower()
+    if any(host == h or host.endswith("." + h) for h in _AD_HOSTS):
+        return "广告或统计域名"
+    if _same_url(url, entry_url):
+        return "与入口页相同"
+    path = (parts.path or "/").lower()
+    if path == "/":
+        return "首页地址"
+    if any(word in path for word in _EXCLUDE_PATH_WORDS):
+        return "帮助/条款/账号类页面"
+    if any(key in (parts.query or "").lower() for key in _TRACKER_PARAMS):
+        return "带跟踪参数"
+    return ""
+
+
+def _strong_signal(url: str, *, token: str, filename: str, source: str) -> bool:
+    """是否存在「这确实是文件链接」的强证据，而不是随便一个站内链接。"""
+    parts = urlsplit(url)
+    path = parts.path or ""
+    blob = f"{url} {path}".lower()
+    if token and token.lower() in blob:
+        return True
+    if filename and filename.lower() in blob:
+        return True
+    if source in ("readonly_input", "clipboard", "data_attr", "page_url"):
+        # 来源本身不是证据：只读框里可能是「Download」文案。仍要求地址本身像分享/文件地址。
+        if _SHARE_PATH_RE.search(path):
+            return True
+        last = path.rstrip("/").split("/")[-1]
+        if len(last) >= 6 and re.fullmatch(r"[A-Za-z0-9_-]{6,}", last):
+            return True
+        return False
+    if _SHARE_PATH_RE.search(path):
+        return True
+    last = path.rstrip("/").split("/")[-1]
+    if len(last) >= 6 and re.fullmatch(r"[A-Za-z0-9_-]{6,}", last):
+        return True
+    return False
+
+
+def _score_candidate(url: str, *, page_url: str, token: str, filename: str, source: str) -> tuple[int, list[str]]:
+    parts = urlsplit(url)
+    page = urlsplit(page_url)
+    path = (parts.path or "").lower()
+    score = 0
+    reasons: list[str] = []
+    blob = f"{url} {parts.path}".lower()
+
+    if token and token.lower() in blob:
+        score += 8
+        reasons.append("含测试文件标识")
+    if filename and filename.lower() in blob:
+        score += 6
+        reasons.append("含测试文件名")
+    if parts.netloc.lower() == page.netloc.lower():
+        score += 4
+        reasons.append("与当前页同站点")
+    if _SHARE_PATH_RE.search(path):
+        score += 3
+        reasons.append("路径像分享/文件地址")
+    if any(word in path for word in ("share", "download", "file")):
+        score += 2
+        reasons.append("路径含 share/download/file")
+    if source == "readonly_input":
+        score += 2
+        reasons.append("来自只读链接框")
+    if source == "page_url":
+        score += 2
+        reasons.append("当前页面地址已变为候选")
+    if len(path.strip("/")) >= 4:
+        score += 1
+    if "upload" in path:
+        score -= 3
+        reasons.append("路径像上传页本身")
+    if score <= 0:
+        score = 1
+        reasons.append("仅作为弱候选")
+    return score, reasons
+
+
+def _collect_items(session) -> list[dict]:
+    """从主文档与可读 iframe 里采集链接候选（不抛异常，读不到的 frame 跳过）。"""
+    items: list[dict] = []
+    for frame in session.page.frames:
+        try:
+            data = frame.evaluate(_JS_EXTRACT)
+        except Exception:
+            continue
+        page_url = data.get("url") or session.page.url
+        for item in data.get("items") or []:
+            item["page_url"] = page_url
+            items.append(item)
+    return items
+
+
+def extract_share_links(
+    session,
+    *,
+    entry_url: str,
+    token: str = "",
+    filename: str = "",
+) -> tuple[list[LinkCandidate], list[dict]]:
+    """采集并过滤候选分享链接，返回（可信候选，被排除项）。
+
+    排除：入口页本身、首页、广告/统计域名、帮助/条款/账号页、跟踪参数、
+    以及 ``javascript:`` / ``blob:`` / ``data:`` 等非 HTTP 地址。
+    另外要求「分数 + 强证据」双达标：导航链接（/partners、/features）不会被当成分享链接。
+    """
+    candidates: dict[str, LinkCandidate] = {}
+    rejected: list[dict] = []
+
+    def consider(url: str, *, raw: str, source: str, origin: str) -> None:
+        reason = _exclusion_reason(url, entry_url)
+        if reason:
+            rejected.append({"raw": raw, "resolved": url, "source": source, "reason": reason})
+            return
+        score, reasons = _score_candidate(
+            url, page_url=origin, token=token, filename=filename, source=source
+        )
+        if score < MIN_SHARE_SCORE or not _strong_signal(
+            url, token=token, filename=filename, source=source
+        ):
+            rejected.append({
+                "raw": raw, "resolved": url, "source": source,
+                "reason": f"证据不足（分数 {score}）：{', '.join(reasons) or '无强特征'}",
+            })
+            return
+        key = _normalize_url(url)
+        previous = candidates.get(key)
+        if previous is None or score > previous.score:
+            candidates[key] = LinkCandidate(
+                url=url, source=source, raw=raw, score=score, reasons=reasons, origin=origin
+            )
+
+    # 当前页面地址本身也可能是分享页：很多站点上传完直接跳到 /s/xxx
+    page_url = session.page.url
+    if page_url and not _same_url(page_url, entry_url):
+        consider(page_url, raw=page_url, source="page_url", origin=page_url)
+
+    for item in _collect_items(session):
+        source = item.get("source", "")
+        raw = item.get("raw", "")
+        origin = item.get("page_url") or page_url
+        resolved = resolve_candidate(raw, origin, source=source)
+        if not resolved:
+            if raw:
+                rejected.append({"raw": raw, "source": source, "reason": "无法解析为 HTTP(S) 地址"})
+            continue
+        consider(resolved, raw=raw, source=source, origin=origin)
+
+    ordered = sorted(candidates.values(), key=lambda c: (-c.score, c.url))
+    return ordered, rejected
+
+
+def pick_share_link(candidates: list[LinkCandidate]) -> LinkCandidate | None:
+    return candidates[0] if candidates else None
+
+
+def extract_share_link(
+    session,
+    *,
+    entry_url: str,
+    token: str = "",
+    filename: str = "",
+    selector: str = "",
+    frame: str = "",
+    timeout_ms: int = DEFAULT_LINK_WAIT_MS,
+) -> tuple[LinkCandidate | None, list[dict]]:
+    """等待并提取分享链接。
+
+    有 ``selector`` 时优先读该控件；否则做整页采集（含当前页地址）。
+    **只在拿到可信候选时返回**；页面异步渲染/上传未完成时持续轮询到超时，
+    宁可不返回，也不把导航链接当成分享链接。
+    """
+    deadline = time.time() + max(1000, timeout_ms) / 1000
+    last_rejected: list[dict] = []
+    while True:
+        if selector:
+            try:
+                value = session.read_link(selector, frame)
+            except TrainingError:
+                value = ""
+            if value:
+                resolved = resolve_candidate(value, session.page.url, source="readonly_input")
+                if resolved and not _exclusion_reason(resolved, entry_url):
+                    score, reasons = _score_candidate(
+                        resolved,
+                        page_url=session.page.url,
+                        token=token,
+                        filename=filename,
+                        source="readonly_input",
+                    )
+                    if score >= MIN_SHARE_SCORE and _strong_signal(
+                        resolved, token=token, filename=filename, source="readonly_input"
+                    ):
+                        return LinkCandidate(
+                            url=resolved,
+                            source="selector",
+                            raw=value,
+                            score=score + 2,
+                            reasons=reasons + ["来自次序表指定控件"],
+                            origin=session.page.url,
+                        ), last_rejected
+
+        candidates, rejected = extract_share_links(
+            session, entry_url=entry_url, token=token, filename=filename
+        )
+        last_rejected = rejected
+        best = pick_share_link(candidates)
+        if best:
+            return best, rejected
+        if time.time() >= deadline:
+            return None, rejected
+        time.sleep(0.4)
+
+
+# --------------------------------------------------------------------------- #
+# 页面信号：阻断条件与存储形态
+# --------------------------------------------------------------------------- #
+_AUTH_WORDS = (
+    "sign in to",
+    "sign in required",
+    "log in to",
+    "login required",
+    "create an account",
+    "requires an account",
+    "登录后",
+    "请先登录",
+    "需要登录",
+    "注册后",
+)
+_CAPTCHA_WORDS = ("captcha", "验证码", "verify you are human", "are you a robot", "不是机器人")
+_PAID_WORDS = (
+    "subscription required",
+    "paid plan required",
+    "premium required",
+    "upgrade to pro to upload",
+    "only available on paid",
+    "付费",
+    "升级会员",
+    "开通会员",
+)
+
+#: 付费信号需要和「上传/下载/必须」出现在同一句里，避免把导航里的 Pricing 当成阻断
+_PAID_RE = re.compile(
+    r"(upgrade|subscribe|premium|paid|pro plan|pricing)[^.]{0,60}"
+    r"(upload|download|required|only|会员)",
+    re.I,
+)
+_P2P_WORDS = (
+    "sender must stay online",
+    "sender stays online",
+    "keep this tab open",
+    "keep this page open",
+    "keep the page open",
+    "peer-to-peer",
+    "peer to peer",
+    "webrtc",
+    "发送方必须在线",
+    "发送方在线",
+    "保持此页面打开",
+    "保持页面打开",
+)
+
+
+def page_signals(session, snapshot=None) -> dict:
+    """读取判断阻断/存储形态所需的页面信号（失败时退回观察文本）。"""
+    signals = {
+        "url": getattr(snapshot, "url", "") or "",
+        "title": getattr(snapshot, "title", "") or "",
+        "text": (getattr(snapshot, "text_sample", "") or "").lower(),
+        "password": False,
+        "captcha": False,
+        "download_links": [],
+    }
+    try:
+        data = session.page.evaluate(_JS_PAGE_SIGNALS)
+    except Exception:
+        return signals
+    signals.update(
+        url=data.get("url") or signals["url"],
+        title=data.get("title") or signals["title"],
+        text=(data.get("text") or signals["text"]).lower(),
+        password=bool(data.get("password")),
+        captcha=bool(data.get("captcha")),
+        download_links=data.get("download_links") or [],
+    )
+    return signals
+
+
+def classify_storage_policy(
+    signals: dict, *, has_content_evidence: bool = False
+) -> tuple[str, str, list[str]]:
+    """按页面信号判断存储形态，返回（policy, error_code, 证据片段）。
+
+    判定顺序：P2P > 页面确实给出了文件（匿名托管）> 账号 > 验证码 > 付费 > 未知。
+
+    ``has_content_evidence`` 只表示**分享页上看到了本次测试文件的文件名/标识**。
+    不能因为页面上有一个（可能是 logo 或「下载 App」的）链接就跳过账号/验证码判断，
+    否则需要登录的页面会被记成匿名托管。
+    """
+    text = signals.get("text") or ""
+    evidence: list[str] = []
+
+    def hit(words: tuple[str, ...]) -> str:
+        for word in words:
+            if word in text:
+                evidence.append(word)
+                return word
+        return ""
+
+    p2p_word = hit(_P2P_WORDS)
+    if p2p_word:
+        return "p2p_sender_online", "", evidence
+
+    if has_content_evidence:
+        return "anonymous_hosted", "", evidence
+
+    auth_word = hit(_AUTH_WORDS)
+    if signals.get("password") and (auth_word or "log in" in text or "sign in" in text):
+        return "requires_auth", "AUTH_REQUIRED", evidence + ["password input"]
+    if auth_word:
+        return "requires_auth", "AUTH_REQUIRED", evidence
+    cap_word = hit(_CAPTCHA_WORDS)
+    if signals.get("captcha") or cap_word:
+        return "captcha_required", "CAPTCHA_REQUIRED", evidence
+    paid_word = hit(_PAID_WORDS)
+    if paid_word:
+        return "payment_required", "PAYMENT_REQUIRED", evidence
+    paid_match = _PAID_RE.search(text)
+    if paid_match:
+        return "payment_required", "PAYMENT_REQUIRED", [paid_match.group(0)[:60]]
+    return "unknown", "", evidence
+
+
+# --------------------------------------------------------------------------- #
+# 分享链接复核（新上下文）
+# --------------------------------------------------------------------------- #
+def _find_download_entry(signals: dict, share_url: str) -> str:
+    """在分享页上找真实文件下载入口。
+
+    只认两种证据：链接带 ``download`` 属性，或路径是**非资源类**文件扩展名。
+    图片/字体/样式/脚本扩展名一律不算——否则页脚的 logo.png 会让一个需要登录的
+    页面看起来「有下载入口」。
+    """
+    for item in signals.get("download_links") or []:
+        href = item.get("href") or ""
+        if not href or _same_url(href, share_url):
+            continue
+        if urlsplit(href).scheme not in ("http", "https"):
+            continue
+        path = urlsplit(href).path or ""
+        if item.get("download"):
+            return href
+        if _FILE_EXT_RE.search(path) and not _ASSET_EXT_RE.search(path):
+            return href
+    return ""
+
+
+def verify_share_link(
+    manager,
+    share_url: str,
+    *,
+    test_file: TestFile,
+    entry_url: str,
+    evidence_dir: str | Path | None = None,
+    timeout_ms: int = DEFAULT_SHARE_VERIFY_MS,
+) -> dict:
+    """在**全新隔离上下文**（无 Cookie）里检查分享链接。
+
+    可达只是中间结果：还要能看到测试文件标识/文件名，或页面上存在真实下载入口。
+    是否真的可下载，最终由 Step6 的哈希校验决定。
+    """
+    result = {
+        "url": share_url,
+        "reachable": False,
+        "status": 0,
+        "final_url": "",
+        "title": "",
+        "token_found": False,
+        "filename_found": False,
+        "download_entry": "",
+        "download_control": {},
+        "password_field": False,
+        "anonymous": False,
+        "policy": "unknown",
+        "policy_evidence": [],
+        "error": "",
+        "screenshot": "",
+    }
+    session = manager.open(share_url, timeout_ms=timeout_ms)
+    try:
+        result["status"] = session.last_status
+        if session.error:
+            result["error"] = session.error
+            return result
+
+        snapshot = session.observe(settle=True)
+        signals = page_signals(session, snapshot)
+        text = signals.get("text") or ""
+        result.update(
+            final_url=signals.get("url") or snapshot.url,
+            title=signals.get("title") or snapshot.title,
+            password_field=bool(signals.get("password")),
+        )
+        haystack = f"{text} {result['final_url']}".lower()
+        result["token_found"] = bool(test_file.token and test_file.token.lower() in haystack)
+        result["filename_found"] = bool(test_file.filename and test_file.filename.lower() in haystack)
+        result["download_entry"] = _find_download_entry(signals, share_url)
+        control = next(
+            (
+                c
+                for c in snapshot.controls
+                if c.control_type in ("button", "link")
+                and ("download" in f"{c.text}{c.aria_label}{c.name}".lower()
+                     or "下载" in f"{c.text}{c.aria_label}{c.name}")
+            ),
+            None,
+        )
+        if control is not None:
+            result["download_control"] = {
+                "selector": control.selector,
+                "frame": control.frame,
+                "control_name": (control.text or control.aria_label or control.name)[:60],
+                "visible": control.visible,
+            }
+        result["reachable"] = 0 < int(result["status"]) < 400
+        result["anonymous"] = result["reachable"] and not result["password_field"]
+
+        has_content = bool(result["token_found"] or result["filename_found"])
+        policy, error_code, evidence = classify_storage_policy(
+            signals, has_content_evidence=has_content
+        )
+        if policy == "unknown" and result["download_entry"]:
+            # 页面上确实有文件下载入口，且没有账号/验证码/付费信号 → 视为匿名托管
+            policy = "anonymous_hosted"
+        result["policy"] = policy
+        result["policy_evidence"] = evidence
+        result["policy_error_code"] = error_code
+
+        if evidence_dir:
+            path = Path(evidence_dir) / "03-share-page.png"
+            if _screenshot(session, path):
+                result["screenshot"] = str(path)
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = f"{type(exc).__name__}: {exc}"
+    finally:
+        session.close()
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# 文件校验（下载结果）
+# --------------------------------------------------------------------------- #
+@dataclass
+class FileExpectation:
+    """下载结果应当满足的条件：字节数 + SHA-256（文件名只作说明）。"""
+
+    sha256: str = ""
+    size_bytes: int = 0
+    filename: str = ""
+    artifact_id: str = ""
+    share_url: str = ""
+
+    @classmethod
+    def coerce(cls, value) -> "FileExpectation":
+        if isinstance(value, FileExpectation):
+            return value
+        if isinstance(value, dict):
+            return cls(
+                sha256=str(value.get("sha256") or value.get("sha256_original") or ""),
+                size_bytes=int(value.get("size_bytes") or 0),
+                filename=str(value.get("filename") or ""),
+                artifact_id=str(value.get("artifact_id") or ""),
+                share_url=str(value.get("share_url") or ""),
+            )
+        raise ActionValidationError(
+            f"无法识别的期望值类型: {type(value).__name__}",
+            "请传 FileExpectation 或包含 sha256_original/size_bytes 的 dict",
+        )
+
+
+def _looks_like_html(path: Path) -> bool:
+    """HTML 错误页不能当下载成功：读头部判断，不做整文件解析。"""
+    try:
+        head = path.read_bytes()[:512].lstrip().lower()
+    except Exception:
+        return False
+    return (
+        head.startswith(b"<!doctype html")
+        or head.startswith(b"<html")
+        or b"<head>" in head[:300]
+    )
+
+
+def verify_file(expected, downloaded_path: str | Path) -> dict:
+    """校验下载文件：存在、非空、不是 HTML、字节数与 SHA-256 一致。
+
+    HTTP 200、按钮点击成功、文件名相同都不算证据；只有字节和哈希算。
+    """
+    exp = FileExpectation.coerce(expected)
+    result = {
+        "ok": False,
+        "path": "",
+        "exists": False,
+        "size_bytes": 0,
+        "sha256": "",
+        "expected_size": exp.size_bytes,
+        "expected_sha256": exp.sha256,
+        "is_html": False,
+        "reasons": [],
+    }
+    if not downloaded_path:
+        result["reasons"].append("没有下载文件路径")
+        return result
+
+    path = Path(downloaded_path)
+    result["path"] = str(path)
+    if not path.is_file():
+        result["reasons"].append("文件不存在")
+        return result
+
+    result["exists"] = True
+    size = path.stat().st_size
+    result["size_bytes"] = size
+    if size == 0:
+        result["reasons"].append("文件为空")
+        return result
+    if _looks_like_html(path):
+        result["is_html"] = True
+        result["reasons"].append("下载内容是 HTML 页面，不是文件")
+        return result
+
+    actual = _sha256_file(path)
+    result["sha256"] = actual
+    if exp.size_bytes and size != exp.size_bytes:
+        result["reasons"].append(f"字节数不一致: 期望 {exp.size_bytes} 实际 {size}")
+    if not exp.sha256:
+        # 只有字节数不足以下结论：同尺寸的错文件也会通过。契约要求必须给 SHA-256。
+        result["reasons"].append("缺少期望的 SHA-256，无法确认文件正确性（字节数不足以下结论）")
+    elif actual.lower() != exp.sha256.lower():
+        result["reasons"].append(f"SHA-256 不一致: 期望 {exp.sha256[:16]}… 实际 {actual[:16]}…")
+    result["ok"] = not result["reasons"]
+    return result
+
+
+def verify_error_from(result: dict) -> TrainingError:
+    """把 verify_file 的失败原因映射成带错误码的异常。"""
+    reasons = "；".join(result.get("reasons") or ["未知原因"])
+    if result.get("is_html"):
+        return InvalidDownloadError(f"下载结果是 HTML 页面: {reasons}")
+    if any("字节数不一致" in r for r in result.get("reasons") or []):
+        return SizeMismatchError(f"文件字节数不一致: {reasons}")
+    if any("SHA-256 不一致" in r for r in result.get("reasons") or []):
+        return HashMismatchError(f"文件哈希不一致: {reasons}")
+    return InvalidDownloadError(f"下载文件未通过校验: {reasons}")
+
+
+def _download_filename(headers: dict, url: str) -> str:
+    disposition = headers.get("content-disposition") or headers.get("Content-Disposition") or ""
+    match = re.search(r"filename\*?=(?:UTF-8''|\")?([^\";]+)", disposition, re.I)
+    if match:
+        from urllib.parse import unquote
+
+        return unquote(match.group(1).strip().strip('"'))
+    name = Path(urlsplit(url).path).name
+    return name or "download.bin"
+
+
+def download_direct(session, url: str, save_dir: str | Path, timeout_ms: int = 60000) -> str:
+    """直接 GET 文件地址并落盘（用于「链接本身就是文件响应」的站点）。
+
+    使用上下文自带的 request，因此仍带该上下文的 Cookie；
+    返回 HTML 页面、4xx/5xx、空响应一律报错，不写文件。
+    """
+    directory = Path(save_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        response = session.context.request.get(url, timeout=timeout_ms)
+    except Exception as exc:  # noqa: BLE001
+        raise DownloadError(
+            f"直接请求文件失败: {type(exc).__name__}: {exc}",
+            "检查链接是否需要浏览器会话或已过期",
+        ) from exc
+
+    status = int(getattr(response, "status", 0) or 0)
+    if status in (404, 410):
+        raise LinkConsumedError(f"链接不可用（HTTP {status}），可能已被消耗或过期")
+    if status >= 400:
+        raise DownloadError(f"直接请求文件返回 HTTP {status}")
+    if status == 0:
+        raise DownloadError("直接请求没有拿到 HTTP 状态")
+
+    headers = dict(getattr(response, "headers", {}) or {})
+    ctype = (headers.get("content-type") or headers.get("Content-Type") or "").lower()
+    disposition = headers.get("content-disposition") or headers.get("Content-Disposition") or ""
+    body = response.body()
+    if not body:
+        raise InvalidDownloadError("响应体为空，不是文件")
+    if "text/html" in ctype and "attachment" not in disposition.lower():
+        raise InvalidDownloadError(
+            "服务器返回 HTML 页面而不是文件",
+            "该链接可能是需要点击的落地页，应使用 download 动作点击而不是直接请求",
+        )
+
+    from training.browser import _unique_download_path
+
+    target = _unique_download_path(directory, _download_filename(headers, url))
+    target.write_bytes(body)
+    return str(target)
+
+
+def _save_dir_for(step: OperationStep, variables: dict) -> Path:
+    """download 动作的落盘目录：只允许本次运行的 DOWNLOAD_DIR。"""
+    raw = str((step.params or {}).get("save_to") or "").strip()
+    if raw in KNOWN_VARIABLES and variables.get(raw):
+        return Path(str(variables[raw]))
+    if raw and raw not in KNOWN_VARIABLES:
+        return Path(raw)
+    if variables.get("DOWNLOAD_DIR"):
+        return Path(str(variables["DOWNLOAD_DIR"]))
+    raise ActionValidationError(
+        "download 动作没有可用的落盘目录",
+        "执行前必须提供 <DOWNLOAD_DIR>（本次运行独立目录）",
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 执行器
+# --------------------------------------------------------------------------- #
+@dataclass
+class StepLog:
+    """一步的实际执行记录（模板值与解析值都留，便于追溯）。"""
+
+    step: int
+    action: str
+    control_name: str = ""
+    selector: str = ""
+    frame: str = ""
+    value_template: str = ""
+    value_resolved: str = ""
+    expected_type: str = ""
+    expected_ok: bool = True
+    ok: bool = False
+    elapsed_ms: int = 0
+    error_code: str = ""
+    error: str = ""
+    note: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "step": self.step,
+            "action": self.action,
+            "control_name": self.control_name,
+            "selector": self.selector,
+            "frame": self.frame,
+            "value_template": self.value_template,
+            "value_resolved": self.value_resolved,
+            "expected_type": self.expected_type,
+            "expected_ok": self.expected_ok,
+            "ok": self.ok,
+            "elapsed_ms": self.elapsed_ms,
+            "error_code": self.error_code,
+            "error": self.error,
+            "note": self.note,
+        }
+
+
+@dataclass
+class ExecutionResult:
+    """一次次序表执行的完整结果。"""
+
+    ok: bool
+    status: str = "failed"          # completed / failed
+    error_code: str = ""
+    error: str = ""
+    steps: list[StepLog] = field(default_factory=list)
+    variables: dict = field(default_factory=dict)
+    started_at: str = ""
+    finished_at: str = ""
+    elapsed_ms: int = 0
+
+    def failed_step(self) -> StepLog | None:
+        return next((s for s in self.steps if not s.ok), None)
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "status": self.status,
+            "error_code": self.error_code,
+            "error": self.error,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "elapsed_ms": self.elapsed_ms,
+            "variables": {k: v for k, v in self.variables.items()},
+            "steps": [s.to_dict() for s in self.steps],
+        }
+
+    def to_markdown(self) -> str:
+        head = (
+            "| 步骤 | 目标控件 | 操作 | 结果 | 耗时(ms) | 说明 |\n"
+            "| --- | --- | --- | --- | --- | --- |\n"
+        )
+        rows = []
+        for s in self.steps:
+            outcome = "成功" if s.ok else f"失败（{s.error_code or 'ERROR'}）"
+            detail = s.note or s.error or (s.value_resolved or "")
+            rows.append(
+                f"| {s.step} | {_cell(s.control_name or s.selector)} | {s.action} | "
+                f"{outcome} | {s.elapsed_ms} | {_cell(detail)[:120]} |"
+            )
+        return head + "\n".join(rows) + "\n"
+
+
+def _cell(text: str) -> str:
+    return str(text or "").replace("|", "\\|").replace("\n", " ")
+
+
+def _code_of(exc: Exception) -> str:
+    if isinstance(exc, MissingVariableError):
+        return "MISSING_VARIABLE"
+    code = getattr(exc, "code", "")
+    if code:
+        return str(code)
+    if isinstance(exc, ConditionTimeout):
+        return "TIMEOUT"
+    if isinstance(exc, LocatorNotFoundError):
+        return "LOCATOR_NOT_FOUND"
+    if isinstance(exc, AmbiguousLocatorError):
+        return "LOCATOR_AMBIGUOUS"
+    return "EXECUTION_ERROR"
+
+
+def _resolve_step_value(step: OperationStep, variables: dict) -> str:
+    try:
+        return render(step.value, variables) if step.value else ""
+    except MissingVariableError as exc:
+        raise ActionValidationError(
+            f"第 {step.step} 步缺少运行变量 <{exc.args[0]}>",
+            "执行前必须提供 TEST_FILE / SHARE_URL / ENTRY_URL 等变量",
+        ) from exc
+
+
+def _precheck_step(step: OperationStep, resolved: str, session) -> str:
+    """动作执行前的参数与定位检查，返回一句预检说明。"""
+    action = step.action
+    if action == "navigate":
+        if not re.match(r"^https?://", resolved, re.I):
+            raise ActionValidationError(
+                f"第 {step.step} 步 navigate 目标不是 HTTP(S) 地址: {resolved or '(空)'}",
+                "不允许 javascript:/data:/blob:/file: 等协议",
+            )
+        return "URL 协议通过"
+    if action in SELECTOR_ACTIONS or (action == "extract_link" and step.selector):
+        if not step.selector:
+            raise ActionValidationError(f"第 {step.step} 步 {action} 缺少 selector")
+        count = session.locator_count(step.selector, step.frame)
+        if count == -1:
+            raise LocatorNotFoundError(
+                f"第 {step.step} 步定位表达式无效: {step.selector}",
+                "检查选择器语法或 frame 上下文",
+            )
+        if count > 1:
+            raise AmbiguousLocatorError(
+                f"第 {step.step} 步定位命中 {count} 个元素: {step.selector}",
+                selector=step.selector,
+                match_count=count,
+                hint="执行器拒绝默认取第一个，请重新规划更具体的定位器",
+            )
+        if count == 0:
+            return "预检未命中（可能稍后渲染，交给动作等待）"
+    if action == "upload_file":
+        if not Path(resolved).is_file():
+            raise ActionValidationError(
+                f"第 {step.step} 步测试文件不存在: {resolved}",
+                "只使用本次生成的测试文件或明确指定的文件",
+            )
+        return "测试文件存在"
+    if action == "extract_link":
+        if step.value not in KNOWN_VARIABLES:
+            raise ActionValidationError(
+                f"第 {step.step} 步提取目标变量未知: {step.value}"
+            )
+    if action == "download":
+        if step.selector:
+            count = session.locator_count(step.selector, step.frame)
+            if count == -1:
+                raise LocatorNotFoundError(
+                    f"第 {step.step} 步下载控件定位表达式无效: {step.selector}"
+                )
+            if count > 1:
+                raise AmbiguousLocatorError(
+                    f"第 {step.step} 步下载控件命中 {count} 个元素: {step.selector}",
+                    selector=step.selector,
+                    match_count=count,
+                    hint="拒绝默认点第一个，请重新规划更具体的定位器",
+                )
+            if count == 0:
+                return "下载控件预检未命中（可能稍后渲染）"
+            return "下载控件就绪"
+        if not resolved:
+            raise ActionValidationError(
+                f"第 {step.step} 步 download 既没有 selector 也没有文件 URL"
+            )
+        if not re.match(r"^https?://", resolved, re.I):
+            raise ActionValidationError(
+                f"第 {step.step} 步 download URL 协议不允许: {resolved}"
+            )
+        return "文件 URL 协议通过"
+    return ""
+
+
+def _act(session, action: str, **kwargs):
+    result = session.act(action, **kwargs)
+    if not result.ok:
+        error = BrowserError(result.error or f"{action} 执行失败")
+        error.code = result.error_code or "BROWSER_ERROR"
+        raise error
+    return result
+
+
+def _verify_expected(
+    condition: Condition,
+    variables: dict,
+    session,
+    *,
+    frame: str = "",
+    step_timeout_ms: int = 0,
+) -> None:
+    """执行后校验条件。文件类条件由执行器算，页面类条件交给会话层。"""
+    timeout = condition.timeout_ms or step_timeout_ms or CONFIG.get("page_timeout_ms", 8000)
+    ctype = condition.type
+
+    if ctype == "file_exists":
+        path = Path(render(condition.value, variables))
+        if not path.is_file():
+            raise InvalidDownloadError(f"文件不存在: {path}")
+        if path.stat().st_size == 0:
+            raise InvalidDownloadError(f"文件为空: {path}")
+        if _looks_like_html(path):
+            raise InvalidDownloadError(f"落盘内容是 HTML 页面，不是文件: {path}")
+        return
+    if ctype == "hash_matches":
+        expected = render(condition.value, variables).lower()
+        # 只校验本次下载落盘的文件。回退到 TEST_FILE 等于拿原文件和原哈希自比，
+        # 在没有下载的情况下也会恒为真——这正是要堵掉的假成功路径。
+        target = variables.get("DOWNLOADED_FILE") or ""
+        if not expected:
+            raise InvalidDownloadError("hash_matches 缺少期望的 SHA-256")
+        if not target or not Path(target).is_file():
+            raise InvalidDownloadError(
+                f"没有可校验的下载文件（DOWNLOADED_FILE={target or '(空)'}）；"
+                "哈希校验只接受本次下载落盘的文件"
+            )
+        check = verify_file(FileExpectation(sha256=expected), target)
+        if not check["ok"]:
+            raise verify_error_from(check)
+        return
+    if ctype == "link_found":
+        name = condition.target
+        if not variables.get(name):
+            raise ConditionTimeout(f"变量 {name} 仍为空", condition=ctype)
+        return
+
+    session.wait_for(condition, timeout_ms=timeout, frame=frame)
+
+
+def _dispatch_step(
+    step: OperationStep,
+    resolved: str,
+    session,
+    variables: dict,
+    *,
+    entry_url: str,
+    test_file: TestFile | None,
+    link_timeout_ms: int,
+) -> None:
+    action = step.action
+    timeout = step.timeout_ms or CONFIG.get("page_timeout_ms", 8000)
+
+    if action == "navigate":
+        _act(session, "navigate", value=resolved, timeout_ms=timeout)
+        return
+    if action == "upload_file":
+        _act(session, "upload_file", selector=step.selector, value=resolved,
+             frame=step.frame, timeout_ms=timeout)
+        return
+    if action in ("fill", "click", "select"):
+        kwargs = {"selector": step.selector, "value": resolved, "frame": step.frame,
+                  "timeout_ms": timeout}
+        _act(session, action, **kwargs)
+        return
+    if action == "check":
+        _act(session, "check", selector=step.selector,
+             value=str(step.params.get("desired", "true")), frame=step.frame,
+             timeout_ms=timeout)
+        return
+    if action == "wait":
+        if step.selector:
+            session.wait_for(Condition("element_visible", target=step.selector), timeout_ms=timeout)
+        else:
+            session.page.wait_for_timeout(timeout)
+        return
+    if action == "extract_link":
+        link, rejected = extract_share_link(
+            session,
+            entry_url=entry_url,
+            token=test_file.token if test_file else "",
+            filename=test_file.filename if test_file else "",
+            selector=step.selector,
+            frame=step.frame,
+            timeout_ms=link_timeout_ms,
+        )
+        if link is None:
+            raise LinkNotFoundError(
+                f"未在 {link_timeout_ms}ms 内找到分享链接（排除了 {len(rejected)} 条候选）",
+                "页面可能尚未生成链接，或链接出现在广告/帮助类地址里",
+            )
+        variables[step.value] = link.url
+        return
+    if action == "download":
+        save_dir = _save_dir_for(step, variables)
+        if step.selector:
+            path = session.click_and_download(
+                step.selector,
+                frame=step.frame,
+                timeout_ms=timeout,
+                save_dir=str(save_dir),
+            )
+        else:
+            path = download_direct(session, resolved, save_dir, timeout_ms=timeout)
+        variables["DOWNLOADED_FILE"] = path
+        return
+    if action == "verify":
+        return  # 由 _verify_expected 处理
+    raise UnsupportedScenario(f"执行器不支持动作 {action}", reason="UNKNOWN_ACTION")
+
+
+def execute_sequence(
+    sequence: OperationSequence,
+    variables: dict,
+    session,
+    *,
+    entry_url: str = "",
+    test_file: TestFile | None = None,
+    evidence_dir: str | Path | None = None,
+    run_id: str = "",
+    link_timeout_ms: int = DEFAULT_LINK_WAIT_MS,
+) -> ExecutionResult:
+    """按次序表逐步执行，记录每步耗时与结果。
+
+    支持 ``upload`` 与 ``download`` 两种次序表；任何一步失败都会停止并返回失败，
+    不会因为「页面看起来正常」而把整次执行判成功。
+    """
+    problems = sequence.problems()
+    if problems:
+        raise PlanValidationError(
+            f"{sequence.domain} 次序表未通过校验: {' / '.join(problems[:5])}",
+            "先用 validate_plan 校验规划结果，再交给执行器",
+        )
+    if sequence.seq_type not in ("upload", "download"):
+        raise NotImplementedStepError(
+            f"执行器只支持 upload/download 次序表，收到 {sequence.seq_type}"
+        )
+
+    entry_url = entry_url or variables.get("ENTRY_URL") or sequence.site_url
+    evidence_path = Path(evidence_dir) if evidence_dir else None
+    if evidence_path:
+        evidence_path.mkdir(parents=True, exist_ok=True)
+
+    started_at = datetime.now().isoformat(timespec="seconds")
+    started = time.time()
+    logs: list[StepLog] = []
+    ok = True
+    error_code = ""
+    error = ""
+
+    for step in sequence.steps:
+        log = StepLog(
+            step=step.step,
+            action=step.action,
+            control_name=step.control_name,
+            selector=step.selector,
+            frame=step.frame,
+            value_template=step.value,
+            expected_type=step.expected.type if step.expected else "",
+        )
+        step_started = time.time()
+        try:
+            resolved = _resolve_step_value(step, variables)
+            log.value_resolved = resolved
+            log.note = _precheck_step(step, resolved, session)
+            _dispatch_step(
+                step, resolved, session, variables,
+                entry_url=entry_url, test_file=test_file, link_timeout_ms=link_timeout_ms,
+            )
+            if step.expected:
+                try:
+                    _verify_expected(
+                        step.expected, variables, session,
+                        frame=step.frame, step_timeout_ms=step.timeout_ms,
+                    )
+                except TrainingError as exc:
+                    if step.expected.optional:
+                        log.expected_ok = False
+                        log.note = (log.note + f"；可选条件未通过: {exc}").strip("；")
+                    else:
+                        raise
+            log.ok = True
+        except Exception as exc:  # noqa: BLE001 - 执行失败要记录，不能中断整批
+            log.ok = False
+            log.error_code = _code_of(exc)
+            log.error = str(exc)
+        finally:
+            log.elapsed_ms = int((time.time() - step_started) * 1000)
+            logs.append(log)
+            if evidence_path:
+                _flush_execution(evidence_path, sequence, logs, run_id, started_at)
+
+        if not log.ok:
+            ok = False
+            error_code = log.error_code
+            error = f"第 {step.step} 步({step.action})失败: {log.error}"
+            break
+
+    result = ExecutionResult(
+        ok=ok,
+        status="completed" if ok else "failed",
+        error_code=error_code,
+        error=error,
+        steps=logs,
+        variables=dict(variables),
+        started_at=started_at,
+        finished_at=datetime.now().isoformat(timespec="seconds"),
+        elapsed_ms=int((time.time() - started) * 1000),
+    )
+    if evidence_path:
+        _flush_execution(evidence_path, sequence, logs, run_id, started_at, result=result)
+        (evidence_path / "execution.md").write_text(
+            f"### {sequence.domain} {'下载' if sequence.seq_type == 'download' else '上传'}执行记录\n\n"
+            f"{result.to_markdown()}",
+            encoding="utf-8",
+        )
+    return result
+
+
+def _flush_execution(
+    directory: Path,
+    sequence: OperationSequence,
+    logs: list[StepLog],
+    run_id: str,
+    started_at: str,
+    result: ExecutionResult | None = None,
+) -> None:
+    """把执行日志写盘（先写临时文件再替换），中途崩溃也留得下已完成的步骤。"""
+    payload = {
+        "run_id": run_id,
+        "domain": sequence.domain,
+        "seq_type": sequence.seq_type,
+        "sequence_id": sequence.sequence_id,
+        "version": sequence.version,
+        "started_at": started_at,
+        "steps": [log.to_dict() for log in logs],
+    }
+    if result is not None:
+        payload["ok"] = result.ok
+        payload["status"] = result.status
+        payload["error_code"] = result.error_code
+        payload["error"] = result.error
+        payload["finished_at"] = result.finished_at
+    path = directory / "execution.json"
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+# --------------------------------------------------------------------------- #
+# 证据
+# --------------------------------------------------------------------------- #
+def _screenshot(session, path: str | Path) -> bool:
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        session.page.screenshot(path=str(path), full_page=False)
+        return True
+    except Exception:
+        return False
+
+
+def _write_json(path: Path, payload: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _safe_name(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text or "site")[:60]
+
+
+# --------------------------------------------------------------------------- #
+# 上传训练
+# --------------------------------------------------------------------------- #
+def train_upload(
+    service: dict,
+    test_file: str = "",
+    *,
+    manager,
+    store,
+    sequence: OperationSequence | None = None,
+    run_dir: str | Path,
+    output_dir: str | Path | None = None,
+    entry_url: str = "",
+    link_timeout_ms: int = DEFAULT_LINK_WAIT_MS,
+    share_verify_ms: int = DEFAULT_SHARE_VERIFY_MS,
+    run_mode: str = "upload",
+) -> dict:
+    """对单个站点做一次真实上传训练。
+
+    ``sequence`` 为空时先规划；否则直接执行给定次序表（用于执行导出的计划）。
+    ``run_mode`` 只影响运行记录的分类（训练 / 重训），不改变执行逻辑。
+    返回可直接写入 ``run_summary.json`` 的结果字典。
+    """
+    started = time.time()
+    service = dict(service or {})
+    entry = entry_url or service.get("url") or (sequence.site_url if sequence else "")
+    domain = service.get("domain") or urlsplit(entry).netloc
+    service.setdefault("url", entry)
+    service.setdefault("domain", domain)
+    run_dir = Path(run_dir)
+    evidence_dir = run_dir / "evidence" / _safe_name(domain)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    result: dict = {
+        "url": entry,
+        "domain": domain,
+        "service_id": "",
+        "run_id": "",
+        "status": "unknown",
+        "error_code": "",
+        "error": "",
+        "storage_policy": "unknown",
+        "share_url": "",
+        "file_url": "",
+        "share_link_found": False,
+        "share_verified": False,
+        "anonymous": False,
+        "artifact_id": "",
+        "test_file": {},
+        "sequence": {},
+        "execution": {},
+        "evidence_dir": str(evidence_dir),
+        "elapsed": 0.0,
+    }
+
+    try:
+        service_id = store.upsert_service(service) if service else ""
+    except Exception as exc:  # noqa: BLE001
+        result.update(status="failed", error_code="DB_ERROR", error=f"服务入库失败: {exc}")
+        return result
+
+    result["service_id"] = service_id
+    run_id = store.create_run(
+        service_id=service_id,
+        mode=run_mode,
+        seq_type="upload",
+        evidence_dir=str(evidence_dir),
+        phase="prepare",
+    )
+    result["run_id"] = run_id
+
+    # ---- 测试文件：只用本次生成的，或调用方明确指定的 ----
+    try:
+        tf = load_test_file(test_file) if test_file else make_test_file(
+            Path(output_dir or run_dir) / "test_files"
+        )
+    except TrainingError as exc:
+        store.finish_run(run_id, "failed", error_code=getattr(exc, "code", "TEST_FILE_ERROR"),
+                         error_message=exc.message)
+        result.update(status="failed", error_code=getattr(exc, "code", "TEST_FILE_ERROR"),
+                      error=exc.message)
+        return result
+    result["test_file"] = tf.to_dict()
+
+    session = manager.open(entry)
+    seq = sequence
+    plan_outcome = None
+    try:
+        if session.error:
+            store.finish_run(run_id, "failed", error_code="NETWORK_ERROR",
+                             error_message=session.error, phase="navigate")
+            result.update(status="page_error", error_code="NETWORK_ERROR", error=session.error)
+            return result
+
+        snapshot = session.observe(settle=True)
+        if snapshot.error:
+            store.finish_run(run_id, "failed", error_code="NETWORK_ERROR",
+                             error_message=snapshot.error, phase="navigate")
+            result.update(status="page_error", error_code="NETWORK_ERROR", error=snapshot.error)
+            return result
+
+        _screenshot(session, evidence_dir / "01-upload-page.png")
+        signals = page_signals(session, snapshot)
+        policy, blocker_code, evidence = classify_storage_policy(signals)
+        result["storage_policy"] = policy
+
+        # 只有页面上没有上传入口、且出现账号/验证码/付费信号时才判阻断，
+        # 避免把导航栏里的 “Sign in” 误当成整个站点必须登录。
+        if blocker_code and not snapshot.file_inputs:
+            store.finish_run(run_id, "blocked", error_code=blocker_code,
+                             error_message=f"页面阻断: {blocker_code}", phase="precheck")
+            result.update(
+                status="blocked",
+                error_code=blocker_code,
+                error=f"上传入口不可用，页面显示 {policy}（证据: {', '.join(evidence[:3]) or '无'}）",
+                storage_policy=policy,
+            )
+            store.add_observation(
+                "upload_evidence",
+                {"stage": "precheck", "policy": policy, "evidence": evidence,
+                 "file_inputs": len(snapshot.file_inputs)},
+                service_id=service_id,
+                evidence_path=str(evidence_dir / "01-upload-page.png"),
+                method="page_signals",
+                note="上传前判定阻断，未提交文件",
+            )
+            return result
+
+        # ---- 规划（未给定次序表时）----
+        if seq is None:
+            from training.analyzer import plan_upload
+
+            plan_outcome = plan_upload(
+                site_url=entry, domain=domain, snapshot=snapshot, session=session,
+            )
+            seq = plan_outcome.seq
+            if seq is None:
+                code = "NO_UPLOAD_ENTRY" if plan_outcome.skip_reason == "NO_UPLOAD_ENTRY" else "INVALID_PLAN"
+                store.finish_run(run_id, "skipped", error_code=code,
+                                 error_message=plan_outcome.skip_reason, phase="plan")
+                result.update(
+                    status="no_upload_entry" if code == "NO_UPLOAD_ENTRY" else "invalid_plan",
+                    error_code=code,
+                    error=plan_outcome.skip_reason or plan_outcome.rule_error,
+                )
+                return result
+
+        seq.note = (
+            f"上传实测 run={run_id}；仅验证到分享页可达，未做下载校验"
+            + ("；来自外部次序表" if sequence is not None else "")
+        )
+        try:
+            # 重训时新版本先作为候选保存（is_current=0）；只有随后下载哈希通过、
+            # train_download 调 mark_sequence_verified 时才更新当前版本指针。
+            saved = store.save_sequence(service_id, seq, promote=(run_mode != "retrain_upload"))
+        except PlanValidationError as exc:
+            store.finish_run(run_id, "failed", error_code="INVALID_PLAN",
+                             error_message=exc.message, phase="plan")
+            result.update(status="invalid_plan", error_code="INVALID_PLAN", error=exc.message)
+            return result
+        result["sequence"] = {
+            "sequence_id": saved.sequence_id,
+            "version": saved.version,
+            "save_action": saved.action,
+            "is_current": saved.is_current,
+            "source": seq.source,
+            "steps": len(seq.steps),
+        }
+        store.bind_run_sequence(run_id, saved.sequence_id, saved.version)
+
+        variables = {
+            "ENTRY_URL": entry,
+            "TEST_FILE": tf.path,
+            "ORIGINAL_SHA256": tf.sha256,
+            "DOWNLOAD_DIR": str(Path(run_dir) / "downloads" / _safe_name(domain)),
+            "RUN_ID": run_id,
+            "SERVICE_ID": service_id,
+            "ARTIFACT_ID": "",
+        }
+        Path(variables["DOWNLOAD_DIR"]).mkdir(parents=True, exist_ok=True)
+
+        execution = execute_sequence(
+            seq, variables, session,
+            entry_url=entry, test_file=tf,
+            evidence_dir=evidence_dir, run_id=run_id,
+            link_timeout_ms=link_timeout_ms,
+        )
+        result["execution"] = execution.to_dict()
+        _screenshot(session, evidence_dir / "02-after-upload.png")
+
+        # ---- 执行失败：不提取链接，直接记失败 ----
+        if not execution.ok:
+            code = execution.error_code or "EXECUTION_FAILED"
+            store.finish_run(run_id, "failed", error_code=code,
+                             error_message=execution.error, phase="execute")
+            result.update(status="failed", error_code=code, error=execution.error)
+            _save_artifact(
+                store, run_id, service_id, tf, share_url="", file_url="",
+                policy=policy, note=f"执行失败: {execution.error[:200]}",
+            )
+            return result
+
+        # ---- 提取分享链接（计划里没有 extract_link 步骤时也要提取）----
+        link = None
+        rejected: list[dict] = []
+        if variables.get("SHARE_URL"):
+            link = LinkCandidate(url=variables["SHARE_URL"], source="sequence", raw="", score=100)
+        else:
+            link, rejected = extract_share_link(
+                session,
+                entry_url=entry,
+                token=tf.token,
+                filename=tf.filename,
+                timeout_ms=link_timeout_ms,
+            )
+            if link:
+                variables["SHARE_URL"] = link.url
+
+        if link is None:
+            store.finish_run(run_id, "failed", error_code="LINK_NOT_FOUND",
+                             error_message="上传动作完成但未找到分享链接", phase="extract_link")
+            result.update(
+                status="failed",
+                error_code="LINK_NOT_FOUND",
+                error=f"上传后未找到分享链接（排除 {len(rejected)} 条广告/帮助/首页类候选）",
+            )
+            _save_artifact(store, run_id, service_id, tf, share_url="", file_url="",
+                           policy=policy, note="上传完成但未提取到分享链接")
+            return result
+
+        result["share_url"] = link.url
+        result["share_link_found"] = True
+        _write_json(
+            evidence_dir / "link-candidates.json",
+            {"picked": link.to_dict(), "rejected": rejected[:40]},
+        )
+
+        # ---- 新上下文验证分享链接 ----
+        verification = verify_share_link(
+            manager, link.url, test_file=tf, entry_url=entry,
+            evidence_dir=evidence_dir, timeout_ms=share_verify_ms,
+        )
+        _write_json(evidence_dir / "share-verification.json", verification)
+        result["share_verification"] = verification
+        result["file_url"] = verification.get("download_entry", "")
+
+        share_policy = verification.get("policy", "unknown")
+        # 分享页给出文件时按匿名托管；上传页若明确是 P2P，则保留 P2P 标签（不混入匿名统计）
+        if share_policy == "anonymous_hosted":
+            final_policy = (
+                "p2p_sender_online" if policy == "p2p_sender_online" else "anonymous_hosted"
+            )
+        else:
+            final_policy = share_policy
+        result["storage_policy"] = final_policy
+        result["anonymous"] = bool(verification.get("anonymous")) and final_policy == "anonymous_hosted"
+
+        verified = (
+            bool(verification.get("reachable"))
+            and bool(verification.get("anonymous"))
+            and (bool(verification.get("token_found"))
+                 or bool(verification.get("filename_found"))
+                 or bool(verification.get("download_entry")))
+        )
+        result["share_verified"] = verified
+
+        blocked_code = ""
+        if final_policy in ("requires_auth", "captcha_required", "payment_required"):
+            blocked_code = {
+                "requires_auth": "AUTH_REQUIRED",
+                "captcha_required": "CAPTCHA_REQUIRED",
+                "payment_required": "PAYMENT_REQUIRED",
+            }[final_policy]
+
+        artifact_id = _save_artifact(
+            store, run_id, service_id, tf,
+            share_url=link.url,
+            file_url=verification.get("download_entry", ""),
+            policy=final_policy,
+            note=(
+                "分享页可达但需账号" if blocked_code == "AUTH_REQUIRED"
+                else "P2P 流程，发送方需在线" if final_policy == "p2p_sender_online"
+                else "匿名托管，待 Step6 下载校验" if verified
+                else "分享链接已提取但未在页面上确认文件"
+            ),
+        )
+        result["artifact_id"] = artifact_id
+        variables["ARTIFACT_ID"] = artifact_id
+
+        store.add_observation(
+            "upload_evidence",
+            {
+                "stage": "post_upload",
+                "share_url": link.url,
+                "share_link_source": link.source,
+                "share_link_score": link.score,
+                "share_link_reasons": link.reasons,
+                "verification": verification,
+                "storage_policy": final_policy,
+                "policy_evidence": verification.get("policy_evidence", []),
+                "test_file": tf.to_dict(),
+            },
+            service_id=service_id,
+            artifact_id=artifact_id,
+            evidence_path=str(evidence_dir / "share-verification.json"),
+            method="new_context_probe",
+            note="上传完成后的分享页检查（新上下文，无 Cookie）",
+        )
+
+        if blocked_code:
+            store.finish_run(run_id, "blocked", error_code=blocked_code,
+                             error_message=f"分享页需要 {final_policy}", phase="verify")
+            result.update(
+                status="blocked",
+                error_code=blocked_code,
+                error=f"分享页不可匿名访问（{final_policy}），链接已记录但不可直接使用",
+            )
+            return result
+
+        if not verified:
+            reason = (
+                f"分享页 HTTP {verification.get('status')}，可达={verification.get('reachable')}，"
+                f"含文件名={verification.get('filename_found')}，有下载入口={bool(verification.get('download_entry'))}"
+            )
+            store.finish_run(run_id, "failed", error_code="SHARE_LINK_NOT_VERIFIED",
+                             error_message=reason, phase="verify")
+            result.update(status="failed", error_code="SHARE_LINK_NOT_VERIFIED", error=reason)
+            return result
+
+        store.finish_run(run_id, "succeeded", phase="verify")
+        result["status"] = "succeeded"
+        return result
+    except TrainingError as exc:
+        store.finish_run(run_id, "failed", error_code=getattr(exc, "code", "EXECUTION_ERROR"),
+                         error_message=exc.message, phase="execute")
+        result.update(status="failed", error_code=getattr(exc, "code", "EXECUTION_ERROR"),
+                      error=exc.message)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        store.finish_run(run_id, "failed", error_code="UNEXPECTED_ERROR",
+                         error_message=f"{type(exc).__name__}: {exc}", phase="execute")
+        result.update(status="failed", error_code="UNEXPECTED_ERROR",
+                      error=f"{type(exc).__name__}: {exc}")
+        return result
+    finally:
+        session.close()
+        result["elapsed"] = round(time.time() - started, 2)
+        try:
+            _write_json(evidence_dir / "upload-result.json", _result_for_evidence(result))
+        except Exception:
+            pass
+
+
+def _result_for_evidence(result: dict) -> dict:
+    """证据文件里不写绝对路径以外的敏感内容；只保留本次运行的事实。"""
+    payload = dict(result)
+    payload.pop("execution", None)  # 已单独写在 execution.json
+    return payload
+
+
+def _save_artifact(
+    store,
+    run_id: str,
+    service_id: str,
+    tf: TestFile,
+    *,
+    share_url: str,
+    file_url: str,
+    policy: str,
+    note: str,
+) -> str:
+    return store.save_artifact(
+        run_id=run_id,
+        service_id=service_id,
+        filename=tf.filename,
+        size_bytes=tf.size_bytes,
+        sha256_original=tf.sha256,
+        share_url=share_url,
+        file_url=file_url,
+        storage_policy=policy,
+        note=note,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# 下载训练（Step6）
+# --------------------------------------------------------------------------- #
+_ONE_TIME_WORDS = (
+    "one-time",
+    "one time",
+    "delete after download",
+    "deleted after download",
+    "only once",
+    "仅可下载一次",
+    "一次性链接",
+    "下载后删除",
+)
+_EXPIRY_WORDS = (
+    "expires in",
+    "expires at",
+    "link expires",
+    "valid for",
+    "有效期",
+    "剩余时间",
+    "倒计时",
+)
+_PASSWORD_WORDS = ("password required", "enter password", "password protected", "密码访问", "输入密码")
+_SESSION_WORDS = (
+    "session expired",
+    "same browser",
+    "original browser",
+    "original session",
+    "原会话",
+    "同一浏览器",
+)
+
+
+def probe_link_policy(signals: dict, *, after_status: int = 0) -> dict:
+    """识别一次性、有效期、密码、需原会话等链接条件（只记录，不绕过）。"""
+    text = signals.get("text") or ""
+
+    def hits(words: tuple[str, ...]) -> list[str]:
+        return [word for word in words if word in text]
+
+    one_time = hits(_ONE_TIME_WORDS)
+    expiring = hits(_EXPIRY_WORDS)
+    session = hits(_SESSION_WORDS)
+    password = bool(signals.get("password")) or bool(hits(_PASSWORD_WORDS))
+
+    evidence = (one_time + expiring + session)[:6]
+    result = {
+        "one_time": bool(one_time),
+        "expiring": bool(expiring),
+        "password_required": password,
+        "session_bound": bool(session),
+        "evidence": evidence,
+        "after_recheck_status": int(after_status or 0),
+    }
+    if after_status in (404, 410):
+        result["one_time"] = True
+        result["evidence"].append(f"下载后再次打开返回 HTTP {after_status}")
+    return result
+
+
+def _export_download_plan(seq: OperationSequence, plans_dir: Path) -> Path:
+    plans_dir.mkdir(parents=True, exist_ok=True)
+    path = plans_dir / f"{_safe_name(seq.domain)}_download_v{seq.version or 0}.json"
+    _write_json(path, seq.to_dict())
+    path.with_suffix(".md").write_text(seq.to_markdown(), encoding="utf-8")
+    return path
+
+
+def _verify_failure_code(check: dict) -> str:
+    if check.get("is_html"):
+        return "INVALID_FILE"
+    if any("字节数不一致" in r for r in check.get("reasons") or []):
+        return "SIZE_MISMATCH"
+    if any("SHA-256 不一致" in r for r in check.get("reasons") or []):
+        return "HASH_MISMATCH"
+    return "INVALID_FILE"
+
+
+def service_from_artifact(store, artifact: dict) -> dict:
+    """优先用库里的服务信息；没有就按分享页 host 造一个最小服务。"""
+    service_id = str(artifact.get("service_id") or "")
+    row = store.get_service(service_id) if service_id else None
+    if row:
+        return {
+            "url": row["entry_url"],
+            "domain": row["domain"],
+            "country": row.get("country", ""),
+            "ip": row.get("ip", ""),
+            "keyword": row.get("search_keyword", ""),
+        }
+    share = str(artifact.get("share_url") or "")
+    return {"url": share, "domain": urlsplit(share).netloc}
+
+
+def _train_download(
+    service: dict,
+    artifact: dict | None = None,
+    *,
+    manager,
+    store,
+    run_dir: str | Path,
+    output_dir: str | Path | None = None,
+    artifact_id: str = "",
+    share_url: str = "",
+    expect_sha256: str = "",
+    expect_size: int = 0,
+    timeout_ms: int = 60_000,
+    recheck_link: bool = True,
+    run_mode: str = "download",
+) -> dict:
+    """从真实分享链接下载并校验文件。
+
+    - 新上下文进入分享页（上传方页面已关闭），重新观察、重新规划下载步骤；
+    - 下载落到本次 run 的独立目录，绝不复用历史文件；
+    - 只有字节数与 SHA-256 都与原文件一致，才写 `record_download` 并标 `verified`；
+    - 一次性链接会在下载后复核，结果写入 `observations(kind=download_policy)`。
+    """
+    service = dict(service or {})
+    art = dict(artifact or {})
+    artifact_id = artifact_id or str(art.get("artifact_id") or "")
+    share = share_url or str(art.get("share_url") or "")
+    sha = expect_sha256 or str(art.get("sha256_original") or "")
+    size = int(expect_size or art.get("size_bytes") or 0)
+    entry = str(service.get("url") or share)
+    domain = service.get("domain") or urlsplit(share).netloc
+    run_dir = Path(run_dir)
+    evidence_dir = run_dir / "evidence" / _safe_name(domain) / "download"
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    plans_dir = run_dir / "plans"
+
+    result: dict = {
+        "url": entry,
+        "domain": domain,
+        "service_id": "",
+        "run_id": "",
+        "artifact_id": artifact_id,
+        "status": "unknown",
+        "error_code": "",
+        "error": "",
+        "share_url": share,
+        "downloaded_path": "",
+        "download_sha256": "",
+        "download_size": 0,
+        "verification": {},
+        "link_policy": {},
+        "storage_policy": "",
+        "sequence": {},
+        "execution": {},
+        "evidence_dir": str(evidence_dir),
+        "elapsed": 0.0,
+    }
+
+    if not share:
+        result.update(status="failed", error_code="MISSING_ARTIFACT",
+                      error="没有分享链接，无法下载（请先完成 Step5 上传）")
+        return result
+    if not sha:
+        result.update(status="failed", error_code="MISSING_ARTIFACT",
+                      error="缺少原始 SHA-256，无法判断下载是否正确")
+        return result
+
+    service_id = str(art.get("service_id") or service.get("service_id") or "")
+    if service_id and not store.get_service(service_id):
+        # artifact 可能来自别的库/旧记录；服务不存在就重建，不让外键直接炸
+        service_id = ""
+    if not service_id:
+        service.setdefault("url", entry)
+        service.setdefault("domain", domain)
+        service_id = store.upsert_service(service)
+    result["service_id"] = service_id
+
+    run_id = store.create_run(
+        service_id=service_id,
+        mode=run_mode,
+        seq_type="download",
+        evidence_dir=str(evidence_dir),
+        phase="prepare",
+    )
+    result["run_id"] = run_id
+
+    expectation = FileExpectation(
+        sha256=sha, size_bytes=size, filename=str(art.get("filename") or ""),
+        artifact_id=artifact_id, share_url=share,
+    )
+
+    session = manager.open(share, timeout_ms=timeout_ms)
+    variables: dict = {}
+    execution = None
+    signals: dict = {}
+    saved = None
+    try:
+        status = int(session.last_status or 0)
+        result["share_page_status"] = status
+        if session.error and not status:
+            store.finish_run(run_id, "failed", error_code="NETWORK_ERROR",
+                             error_message=session.error, phase="navigate")
+            result.update(status="page_error", error_code="NETWORK_ERROR", error=session.error)
+            return result
+        if status in (404, 410):
+            store.finish_run(run_id, "failed", error_code="LINK_CONSUMED",
+                             error_message=f"分享页返回 HTTP {status}", phase="navigate")
+            store.add_observation(
+                "download_policy",
+                {"one_time": True, "after_status": status, "share_url": share,
+                 "note": "链接已不可访问，可能是一次性链接被消耗或已过期"},
+                service_id=service_id, artifact_id=artifact_id,
+                evidence_path=str(evidence_dir / "download-policy.json"),
+                method="http_status",
+                note="再次访问分享页失败，未重复下载",
+            )
+            result.update(
+                status="link_consumed",
+                error_code="LINK_CONSUMED",
+                error=f"分享页返回 HTTP {status}：链接可能已被消耗或过期，需重新上传生成新链接",
+            )
+            return result
+        if status >= 400:
+            store.finish_run(run_id, "failed", error_code="SHARE_LINK_UNREACHABLE",
+                             error_message=f"分享页返回 HTTP {status}", phase="navigate")
+            result.update(status="failed", error_code="SHARE_LINK_UNREACHABLE",
+                          error=f"分享页返回 HTTP {status}")
+            return result
+
+        snapshot = session.observe(settle=True)
+        signals = page_signals(session, snapshot)
+        policy, blocker_code, evidence = classify_storage_policy(signals)
+        result["storage_policy"] = policy
+        link_policy = probe_link_policy(signals)
+        result["link_policy"] = link_policy
+        _screenshot(session, evidence_dir / "01-share-page.png")
+        _write_json(evidence_dir / "download-policy.json", link_policy)
+
+        from training.analyzer import plan_download
+
+        outcome = plan_download(
+            site_url=entry, domain=domain, snapshot=snapshot, share_url=share,
+        )
+        seq = outcome.seq
+        if seq is None:
+            code = "NO_DOWNLOAD_ENTRY"
+            if signals.get("password") or link_policy.get("password_required"):
+                code = "AUTH_REQUIRED"
+            elif blocker_code:
+                code = blocker_code
+            store.finish_run(run_id, "blocked" if code != "NO_DOWNLOAD_ENTRY" else "skipped",
+                             error_code=code, error_message=outcome.skip_reason or code,
+                             phase="plan")
+            result.update(
+                status="blocked" if code != "NO_DOWNLOAD_ENTRY" else "no_download_entry",
+                error_code=code,
+                error=f"分享页没有可用的下载入口（{outcome.skip_reason or code}）",
+            )
+            store.add_observation(
+                "download_policy",
+                {"stage": "plan", "policy": policy, "link_policy": link_policy,
+                 "skip_reason": outcome.skip_reason, "evidence": evidence},
+                service_id=service_id, artifact_id=artifact_id,
+                evidence_path=str(evidence_dir / "download-policy.json"),
+                method="page_signals",
+                note="下载前发现阻断或没有下载入口",
+            )
+            return result
+
+        seq.note = f"下载实测 run={run_id}；从真实分享页重新规划，未使用上传首页快照"
+        try:
+            saved = store.save_sequence(service_id, seq)
+        except PlanValidationError as exc:
+            store.finish_run(run_id, "failed", error_code="INVALID_PLAN",
+                             error_message=exc.message, phase="plan")
+            result.update(status="invalid_plan", error_code="INVALID_PLAN", error=exc.message)
+            return result
+        result["sequence"] = {
+            "sequence_id": saved.sequence_id,
+            "version": saved.version,
+            "save_action": saved.action,
+            "steps": len(seq.steps),
+        }
+        store.bind_run_sequence(run_id, saved.sequence_id, saved.version)
+        _export_download_plan(seq, plans_dir)
+
+        download_dir = run_dir / "downloads" / _safe_name(domain)
+        download_dir.mkdir(parents=True, exist_ok=True)
+        variables = {
+            "SHARE_URL": share,
+            "DOWNLOAD_DIR": str(download_dir),
+            "ORIGINAL_SHA256": sha,
+            "ENTRY_URL": entry,
+            "RUN_ID": run_id,
+            "SERVICE_ID": service_id,
+            "ARTIFACT_ID": artifact_id,
+        }
+        execution = execute_sequence(
+            seq, variables, session,
+            entry_url=share, evidence_dir=evidence_dir, run_id=run_id,
+        )
+        result["execution"] = execution.to_dict()
+        result["final_url"] = session.page.url if not session.page.is_closed() else ""
+        _screenshot(session, evidence_dir / "02-after-download.png")
+    except TrainingError as exc:
+        store.finish_run(run_id, "failed", error_code=getattr(exc, "code", "EXECUTION_ERROR"),
+                         error_message=exc.message, phase="execute")
+        result.update(status="failed", error_code=getattr(exc, "code", "EXECUTION_ERROR"),
+                      error=exc.message)
+        return result
+    except Exception as exc:  # noqa: BLE001
+        store.finish_run(run_id, "failed", error_code="UNEXPECTED_ERROR",
+                         error_message=f"{type(exc).__name__}: {exc}", phase="execute")
+        result.update(status="failed", error_code="UNEXPECTED_ERROR",
+                      error=f"{type(exc).__name__}: {exc}")
+        return result
+    finally:
+        session.close()
+
+    downloaded = str(variables.get("DOWNLOADED_FILE") or "")
+    result["downloaded_path"] = downloaded
+    check = verify_file(expectation, downloaded) if downloaded else {
+        "ok": False, "reasons": ["下载动作没有产生落盘文件"], "is_html": False, "sha256": "",
+        "size_bytes": 0, "path": "", "exists": False,
+    }
+    result["verification"] = check
+    result["download_sha256"] = check.get("sha256", "")
+    result["download_size"] = check.get("size_bytes", 0)
+    _write_json(evidence_dir / "file-verification.json", check)
+
+    if not check["ok"]:
+        code = _verify_failure_code(check)
+        if execution is not None and not execution.ok:
+            code = execution.error_code or code
+        message = "；".join(check.get("reasons") or []) or (
+            execution.error if execution is not None else "下载失败"
+        )
+        store.finish_run(run_id, "failed", error_code=code,
+                         error_message=message, phase="verify")
+        result.update(status="failed", error_code=code, error=message)
+        return result
+
+    # ---- 校验通过：记录下载结果并把两端次序表标为 verified ----
+    if artifact_id:
+        store.record_download(artifact_id, downloaded, check["sha256"])
+    if saved is not None:
+        store.mark_sequence_verified(saved.sequence_id, run_id=run_id)
+    upload_sequence_id = ""
+    if art.get("run_id"):
+        upload_run = store.get_run(str(art["run_id"]))
+        if upload_run and upload_run.get("sequence_id"):
+            upload_sequence_id = str(upload_run["sequence_id"])
+            store.mark_sequence_verified(upload_sequence_id, run_id=run_id)
+    result["upload_sequence_id"] = upload_sequence_id
+
+    # ---- 下载后复核链接条件（一次性 / 过期 / 需原会话）----
+    if recheck_link:
+        after_status = 0
+        after_signals = signals
+        probe = manager.open(share, timeout_ms=min(timeout_ms, 15_000))
+        try:
+            after_status = int(probe.last_status or 0)
+            after_signals = page_signals(probe, probe.observe(settle=False))
+            _screenshot(probe, evidence_dir / "03-recheck.png")
+        finally:
+            probe.close()
+        link_policy = probe_link_policy(after_signals, after_status=after_status)
+        result["link_policy"] = link_policy
+        _write_json(evidence_dir / "download-policy.json", link_policy)
+
+    store.add_observation(
+        "download_policy",
+        {
+            "policy": result.get("storage_policy"),
+            "link_policy": result.get("link_policy"),
+            "share_url": share,
+            "downloaded_path": downloaded,
+            "download_sha256": check["sha256"],
+            "download_size": check["size_bytes"],
+        },
+        service_id=service_id,
+        artifact_id=artifact_id,
+        evidence_path=str(evidence_dir / "download-policy.json"),
+        method="hash_compare",
+        note="下载完成并哈希一致；记录链接条件（一次性/有效期/密码/原会话）",
+    )
+
+    store.finish_run(run_id, "succeeded", phase="verify")
+    result["status"] = "succeeded"
+    _write_json(evidence_dir / "download-result.json", _result_for_evidence(result))
+    return result
+
+
+def train_download(
+    service: dict,
+    artifact: dict | None = None,
+    **kwargs,
+) -> dict:
+    """``train_download`` 的公开入口：统一补上耗时，异常路径也带 elapsed。"""
+    started = time.time()
+    result = _train_download(service, artifact, **kwargs)
+    result["elapsed"] = round(time.time() - started, 2)
+    return result
