@@ -24,6 +24,25 @@ from typing import Any
 #: 当前契约版本。加载旧 JSON 时按此字段判断是否需要迁移。
 SCHEMA_VERSION = 2
 
+#: 受支持的契约版本。未知版本必须显式拒绝：按当前版本语义执行未来格式
+#: 会把不认识的字段/动作当成默认值，属于静默误读。
+SUPPORTED_SCHEMA_VERSIONS = (SCHEMA_VERSION,)
+
+
+class UnsupportedSchemaVersion(ValueError):
+    """解析到不在 ``SUPPORTED_SCHEMA_VERSIONS`` 内的版本。
+
+    解析阶段就抛出，避免对象被当成当前版本继续执行；调用方应把它
+    转换成 ``PlanValidationError`` 或输入错误，而不是吞掉。
+    """
+
+    def __init__(self, version: Any) -> None:
+        self.version = version
+        super().__init__(
+            f"不支持的 schema_version: {version!r}"
+            f"（当前仅支持 {', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)}）"
+        )
+
 SEQ_TYPES = ("upload", "download")
 
 #: 次序表状态。generated=已生成未验证；verified=真实跑通并校验；stale=曾通过但已失效
@@ -374,6 +393,13 @@ class OperationSequence:
 
     @classmethod
     def from_dict(cls, data: dict) -> "OperationSequence":
+        raw_version = data.get("schema_version", SCHEMA_VERSION)
+        try:
+            version = int(raw_version) if raw_version not in (None, "") else SCHEMA_VERSION
+        except (TypeError, ValueError):
+            raise UnsupportedSchemaVersion(raw_version) from None
+        if version not in SUPPORTED_SCHEMA_VERSIONS:
+            raise UnsupportedSchemaVersion(version)
         return cls(
             site_url=str(data.get("site_url", "") or ""),
             domain=str(data.get("domain", "") or ""),
@@ -384,7 +410,7 @@ class OperationSequence:
             sequence_id=str(data.get("sequence_id", "") or ""),
             service_id=str(data.get("service_id", "") or ""),
             version=int(data.get("version", 0) or 0),
-            schema_version=int(data.get("schema_version", SCHEMA_VERSION) or SCHEMA_VERSION),
+            schema_version=version,
             variables=list(data.get("variables") or []),
             created_at=str(data.get("created_at", "") or ""),
             verified_at=str(data.get("verified_at", "") or ""),
@@ -440,6 +466,12 @@ class OperationSequence:
 
     def problems(self) -> list[str]:
         out: list[str] = []
+        # F10：版本是执行语义的一部分。未知版本按 v2 跑等于猜，必须先拒绝。
+        if self.schema_version not in SUPPORTED_SCHEMA_VERSIONS:
+            out.append(
+                f"不支持的 schema_version: {self.schema_version!r}"
+                f"（当前仅支持 {', '.join(str(v) for v in SUPPORTED_SCHEMA_VERSIONS)}）"
+            )
         if self.seq_type not in SEQ_TYPES:
             out.append(f"seq_type 非法: {self.seq_type}")
         if self.status not in SEQ_STATUSES:

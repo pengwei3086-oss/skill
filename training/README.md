@@ -38,9 +38,9 @@ Step9+（保存时间验证）尚未实现，本文件不会把未实现的能�
 | `list` | `--mode list` | 读取清单、校验、规范化、去重、筛选、打印/导出名单 | 不启动浏览器、不写数据库、不联网 |
 | `plan`（默认） | `--mode plan` | 用持久会话观察首页（含 iframe / 隐藏 input / 浮层），生成上传/下载次序表 → 结构校验 → 入库（版本化）→ 导出 JSON | **不上传文件、不下载、不做哈希校验** |
 | `export` | `--mode export` | 从数据库重新导出次序表（JSON + 四列表 markdown） | 不重新规划、不启动浏览器 |
-| `execute` | `--mode execute` | 生成/加载测试文件 → 规划（或读取 `--plan`）→ 真实提交 → 提取分享链接 → **新上下文**复核 → 写 `runs`/`artifacts`/证据 | **不下载、不做哈希校验**；`verified` 仍不会被写 |
-| `full` | `--mode full` | 上传（同 `execute`）→ 关闭上传页面 → **新上下文**下载 → 字节数/SHA-256 校验 → 写下载次序表与运行记录 | 不重放历史链接（一次性链接会被消耗） |
-| `download` | `--mode download` | 按 `--artifact-id`（或 `--share-url + --sha256`）重新下载并校验 | 不重新上传；链接失效时直接报错 |
+| `execute` | `--mode execute` | 生成/加载测试文件 → 统一规划器（模型+规则，或读取 `--plan`）→ 真实提交 → 提取分享链接 → **新上下文**复核 → 写 `runs`/`artifacts`/证据 | **不下载、不做哈希校验**；`verified` 仍不会被写 |
+| `full` | `--mode full` | 上传（同 `execute`，可用 `--plan`）→ 关闭上传页面 → **新上下文**下载（统一规划器重新规划）→ 字节数/SHA-256 校验 → 写下载次序表与运行记录 | 不重放历史链接（一次性链接会被消耗） |
+| `download` | `--mode download` | 按 `--artifact-id`（或 `--share-url + --sha256`）重新下载并校验；下载计划走统一规划器 | 不重新上传；链接失效时直接报错 |
 | `replay` | `--mode replay` | 加载已验证的上传/下载次序表 → 新文件上传（新上下文）→ 捕获**新链接** → 新上下文下载 → 哈希校验 | **不规划、不调用模型**；不复用训练链接/文件；失败标 `stale` |
 | `transfer` | `--mode transfer` | 统一实际传输：指定服务，或从「近期回放通过」的候选池随机选；执行前先加载双次序表 | 未验证/仅生成过的服务不会进入随机池 |
 | `stats` | `--mode stats --resume <batch_id>` | 从 `batches`/`batch_items`/`runs`/`artifacts` 重算批次统计，写 `batch_stats_*.json/md` | 不启动浏览器、不重跑站点、不改运行结果 |
@@ -122,7 +122,7 @@ python -m training.train [--mode list|plan|export|execute|full|download|replay|t
                          [--only-file 文件] [--only-failed] [--skip-recent 天]
                          [--retry N] [--retry-delay 秒] [--force]
                          [--page-timeout 秒] [--concurrency N] [--log-dir 目录]
-                         [--llm-max-calls N] [--explore] [--headed]
+                         [--llm-max-calls N] [--plan-rounds N] [--explore] [--headed]
 ```
 
 | 参数 | 作用 |
@@ -164,6 +164,7 @@ python -m training.train [--mode list|plan|export|execute|full|download|replay|t
 | `--concurrency` | 批量并发数 1-8，默认 1（串行）；每个任务独立浏览器会话 |
 | `--log-dir` | 批量结构化日志目录，默认写该批次 `run_dir/batch.log`（另有 `.jsonl`） |
 | `--llm-max-calls` | 本次运行模型调用上限，0=不限；超限降级到规则并记 `LLM_BUDGET_EXCEEDED` |
+| `--plan-rounds` | 模型规划最多轮数 1-3（默认 2）；第一轮非法时带失败原因再问一次，预算用尽立即停止 |
 | `--explore` | 规划时**真的选中测试文件**，用于捕捉「选择后才出现」的按钮；有站点侧效应，默认关闭 |
 | `--headed` | 显示浏览器窗口，调试用 |
 
@@ -479,7 +480,11 @@ python -m training.tests.check_browser
 
 # 8. 规划自测（规则/导航/多步/LLM 校验降级/语言，不联网）
 python -m training.tests.check_planner
-#   期望: 20/20 通过；含「入口条件来自导航前首页」「字面直链被拒」「模型步骤号乱序被拒」
+#   期望: 20/20 通过
+
+python -m training.tests.check_t05
+#   期望: 7/7 通过；模拟模型 → full 端到端、已校验计划、非法响应降级、
+#          预算超限、无 key、回放 0 调用、重训走规划器（本地站点，不联网）；含「入口条件来自导航前首页」「字面直链被拒」「模型步骤号乱序被拒」
 
 # 9. 执行器与上传训练自测（本地真实收文件的 HTTP 服务，不联网）
 python -m training.tests.check_executor
@@ -603,10 +608,12 @@ python -m training.train --mode plan --limit 3 --output-dir training/output/step
 | 自包含 | 没有链接框时也会补一个 `extract_link(SHARE_URL)`（整页采集），导出的上传表因此能独立完成「上传 + 拿链接」 |
 | 语言 | 先看 `html lang`/meta，再看文字脚本（西里尔/阿拉伯/汉字），最后看关键词；依据写进 `services.language_evidence`，与 `search_keyword` 分开存 |
 
-**LLM 路径**：把候选（含 selector/frame）、任务目标、已执行动作、最近失败原因交给模型；
-模型只能挑候选、填参数，输出经同一套校验。页面文字被明确标为数据，其中的「指令」不执行；
-任何 Python/shell/JS 片段都会被拒绝。模型失败会记录原因并降级到规则，两条结果分别留在
-`upload.llm_error` 与规则计划里。
+**LLM 路径（T05 起统一接入训练流程）**：`analyzer.Planner` 把候选（含 selector/frame）、
+任务目标、已执行动作、最近失败原因交给模型；`plan` / `execute` / `full` / `download` / 重训
+共用这一入口，`--plan-rounds` 控制有限轮（1-3），每次调用先扣预算。模型只能挑候选、填参数，
+输出经同一套校验；页面文字被明确标为数据，其中的「指令」不执行；任何 Python/shell/JS 片段
+都会被拒绝。模型失败/非法响应会记录原因（`planning.llm_error`）并降级到规则，入库来源仍是
+`rule`；预算用尽写 `budget_rejected`，不中断流程。**回放路径不构造 `Planner`，永远不调用模型。**
 
 **校验会拒绝**：白名单外的动作、候选之外的定位器、错误参数类型、**模型给的步骤号不连续**
 （不再靠重编号掩盖）、超过 12 步或累计超时、未知条件类型、`javascript:`/`data:` 导航、代码片段、
@@ -663,7 +670,7 @@ python -m training.tests.check_planner
 | 规划 | 只用**分享页快照**，不用上传首页；没有真实下载入口 → `NO_DOWNLOAD_ENTRY`；密码页 → `blocked / AUTH_REQUIRED` |
 | 下载 | `download` 有 `selector` → 点击并等 `download` 事件（监听在会话建立时已注册，早于点击）；只有 URL → 用上下文 request 直接 GET |
 | 落盘 | 每次 run 独立目录 `runs/<id>/downloads/<domain>/`；同名文件自动加序号，不覆盖、不复用历史文件 |
-| 校验 | 存在、非空、不是 HTML、字节数与 SHA-256 一致。HTTP 200、点击成功、文件名相同都不算；**只给字节数不给 SHA-256 一律判失败**（同尺寸的错文件也会过） |
+| 校验 | 先算哈希再判类型：存在、非空、字节数与 SHA-256 一致即通过，合法 HTML 原文件同样按哈希通过；HTML 仅作诊断。哈希不符的错误页、缺 SHA-256 一律失败（同尺寸的错文件也会过） |
 | 哈希条件 | `hash_matches` 只校验本次下载落盘的文件（`DOWNLOADED_FILE`）；没有下载文件就报错，不会退回拿原测试文件自比 |
 | 一次性 | 页面文案 + 下载后再次打开分享页（404/410）双重判断，写入 `observations(kind=download_policy)` |
 | 标 verified | 只有哈希通过，才把下载次序表与对应的上传次序表都标 `verified`；失败只写失败运行记录 |

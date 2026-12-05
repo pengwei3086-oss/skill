@@ -218,6 +218,13 @@ def load_sequence_for_replay(
             + (f"（版本 {version}）" if version else ""),
             "先用 --mode plan/execute/full 训练并通过哈希校验；回放不接受未验证的计划",
         )
+    # F10：库内加载也要过契约校验（版本、步骤、占位符），不只看 status。
+    problems = seq.problems()
+    if problems:
+        raise PlanValidationError(
+            f"{seq_type} 次序表 {seq.sequence_id} 未通过校验: {' / '.join(problems[:5])}",
+            "未知 schema_version 或结构非法时不能回放；先迁移/重训该版本",
+        )
     if seq.status != "verified":
         raise SequenceNotVerifiedError(
             f"{seq_type} 次序表 {seq.sequence_id} 状态是 {seq.status}，不是 verified",

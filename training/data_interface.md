@@ -57,7 +57,7 @@ Step3 及以后的浏览器、执行器、回放、批量、评估模块**只允
 | `service_id` | TEXT FK | 指向 `services.service_id` |
 | `seq_type` | TEXT | `upload` / `download` |
 | `version` | INT | 同服务同类型内从 1 递增 |
-| `schema_version` | INT | 当前为 2；用于识别旧格式 |
+| `schema_version` | INT | 当前为 2；只接受受支持版本，999/1 等未知版本在解析、加载、执行、入库时一律拒绝 |
 | `steps_json` | TEXT | 完整的 `OperationSequence.to_dict()`，见 §4 |
 | `source` | TEXT | `rule` / `llm` / `manual` / `legacy_migration` |
 | `status` | TEXT | `generated` / `verified` / `stale` |
@@ -322,7 +322,7 @@ Step3 及以后的浏览器、执行器、回放、批量、评估模块**只允
 | `SHARE_LINK_UNREACHABLE` | 分享页 HTTP 4xx/5xx（除 404/410）或导航失败 |
 | `LINK_CONSUMED` | 分享页返回 404/410：一次性链接已被消耗或已过期 |
 | `MISSING_ARTIFACT` | 没有分享链接或没有原始 SHA-256，无法发起可校验的下载 |
-| `INVALID_FILE` | 落盘内容是 HTML 错误页、空文件或不存在 |
+| `INVALID_FILE` | 落盘为空/不存在，或内容是 HTML 错误页且哈希不符（合法 HTML 原文件按哈希通过，见 §16） |
 | `SIZE_MISMATCH` | 字节数与原文件不一致 |
 | `HASH_MISMATCH` | SHA-256 与原文件不一致（改名不影响，哈希优先） |
 | `SEQUENCE_NOT_VERIFIED` | 要回放的次序表不存在，或状态不是 `verified` |
@@ -348,6 +348,16 @@ Step3 及以后的浏览器、执行器、回放、批量、评估模块**只允
 | `<RUN_ID>` / `<SERVICE_ID>` / `<ARTIFACT_ID>` | 执行器 | 追溯用 |
 
 ---
+
+## 7.1 版本兼容（F10）
+
+- `SUPPORTED_SCHEMA_VERSIONS` 只包含当前版本（2）。`schema_version` 不是可忽略的元数据，
+  它决定字段与动作语义，未知版本必须拒绝。
+- 拒绝发生在四层：`OperationSequence.from_dict/from_json` 抛 `UnsupportedSchemaVersion`；
+  `problems()`/`validate_sequence()` 返回版本问题；`_row_to_sequence` 比对库列与 JSON 体后抛
+  `PlanValidationError`；`execute_sequence`、`save_sequence`、回放加载在动作前再校验一次。
+- 旧格式（Step1 无 `schema_version` 的 JSON）由迁移函数显式转换后写入 v2，不依赖“按 v2 猜”。
+  需要支持新版本时，必须先加显式迁移与测试，不能直接放宽 `problems()`。
 
 ## 8. 迁移（Step1 旧库 → v2）
 
@@ -646,6 +656,41 @@ store.export_sequences("training/output/exports")    # 从库重导出，需重�
 
 ---
 
+### 13.1 统一规划器（T05 / F11）
+
+`analyzer.Planner` 是 `plan` / `execute` / `full` / `download` / 重训共用的规划入口，
+把「模型调用（含预算）→ 结构校验 → 规则降级」收在一处；回放不经过它。
+
+```python
+from training.analyzer import Planner
+
+planner = Planner.from_config(plan_rounds=2)   # 无 LLM_API_KEY 时 llm_call=None，只用规则
+outcome = planner.plan_upload(site_url=..., domain=..., snapshot=..., session=...)
+outcome = planner.plan_download(site_url=..., domain=..., snapshot=..., share_url=...)
+```
+
+| 规则 | 说明 |
+| --- | --- |
+| 有限轮 | `plan_rounds` 1–3；第一轮不合法时把失败原因作为 `last_failure` 再问一次 |
+| 预算 | 每次调用先 `budget.acquire_or_raise()`；超限立即停止重试并降级到规则 |
+| 校验 | 模型输出必须通过 `validate_plan`（动作白名单、候选定位器、参数、条件、规模）；非法响应不执行 |
+| 降级 | `outcome.source=rule_fallback`，`llm_error` 记录每轮原因；入库的 `sequences.source` 仍写 `rule` |
+| 模型关闭 | `Planner.from_config()` 返回的 `llm_call` 为 `None`，来源为 `rule`，调用数为 0 |
+| 回放 | `replay_upload/replay_download` 只执行已验证次序表，不构造 `Planner`，永远不调用模型 |
+
+`train_upload` / `train_download` 的 `planner` 参数：`None` 表示按配置构建（有 key 才用模型），
+显式传 `Planner.rules_only()` 可强制规则。两个函数都会把本次规划摘要写入结果的
+`planning` 段：
+
+```json
+{"source": "llm", "model_enabled": true, "llm_rounds": 1,
+ "llm_error": "", "rule_error": "", "llm_calls": 1, "budget_rejected": 0,
+ "candidates": 12}
+```
+
+`--plan` 传入的外部上传计划会先在 `_load_plan_file` 里过 `seq.problems()` 与 SHA 版本校验，
+`--mode full` 也接受该计划；下载阶段仍从真实分享页重新规划。
+
 ## 14. 执行器与上传训练（Step5）
 
 ```python
@@ -657,7 +702,8 @@ result = execute_sequence(seq, variables, session, entry_url=..., test_file=tf,
 
 # 上传训练：规划（或给定 seq）→ 执行 → 提取链接 → 新上下文复核 → 写库
 summary = train_upload(service, test_file="", manager=manager, store=store,
-                       sequence=None, run_dir=..., output_dir=..., link_timeout_ms=30000)
+                       sequence=None, planner=Planner.from_config(), run_dir=...,
+                       output_dir=..., link_timeout_ms=30000)
 ```
 
 `ExecutionResult` 字段：`ok` / `status`（`completed` / `failed`）/ `error_code` / `error` /
@@ -747,7 +793,7 @@ HTTP 状态、最终 URL、标题、是否含测试文件名/标识、真实下�
 from training.executor import train_download, verify_file, FileExpectation
 
 summary = train_download(service, artifact, manager=manager, store=store,
-                         run_dir=..., timeout_ms=60000)
+                         planner=Planner.from_config(), run_dir=..., timeout_ms=60000)
 
 check = verify_file(FileExpectation(sha256="…", size_bytes=2048), downloaded_path)
 ```
@@ -760,15 +806,19 @@ check = verify_file(FileExpectation(sha256="…", size_bytes=2048), downloaded_p
 
 1. **新上下文**打开 `share_url`（上传方页面已关闭，不复用上传 Cookie）；
    HTTP 404/410 → `LINK_CONSUMED`，其它 4xx/5xx → `SHARE_LINK_UNREACHABLE`。
-2. 观察分享页 → `plan_download(share_url=...)` 重新规划，**不使用上传首页快照**。
+2. 观察分享页 → 统一规划器 `plan_download(share_url=...)` 重新规划（预算/校验/降级同 §13.1），
+   **不使用上传首页快照**。
    没有真实下载入口 → `NO_DOWNLOAD_ENTRY`；密码框 → `blocked / AUTH_REQUIRED`。
 3. 保存下载次序表（`generated`），导出 `runs/<id>/plans/<domain>_download_v<N>.json/.md`。
 4. 执行：`download` 动作支持两种形态——
    - 有 `selector`：点击控件并在**点击前**已注册的下载监听上等 `download` 事件，
      文件落到 `<DOWNLOAD_DIR>`（同名自动加序号，不覆盖）；
-   - 只有 `value`（文件 URL）：用当前上下文的 request 直接 GET，拒绝 HTML 响应。
-5. 校验：`verify_file(expectation, downloaded_path)` 检查存在、非空、不是 HTML、
-   字节数与 SHA-256 一致。任何一项不符都判失败，**HTTP 200 / 按钮点击成功 / 文件名相同不算**。
+   - 只有 `value`（文件 URL）：用当前上下文的 request 直接 GET。`text/html` 默认拒绝；
+     仅当响应体 SHA-256 与受信原文件（`<ORIGINAL_SHA256>`）精确匹配时允许落盘（原文件本身就是 HTML）。
+5. 校验：`verify_file(expectation, downloaded_path)` **先算哈希**，再谈内容类型：
+   存在、非空、字节数与 SHA-256 一致即通过，任意格式（含 HTML）都按同一标准判定。
+   HTML 仅作诊断标记；哈希不符的 HTML 错误页仍失败，原因里会注明是 HTML。
+   任何一项不符都判失败，**HTTP 200 / 按钮点击成功 / 文件名相同不算**。
    `FileExpectation` 必须带 `sha256`：只给 `size_bytes` 会直接判失败（同尺寸的错文件也会过）。
 6. 通过后才 `record_download()`，并把下载次序表与对应的上传次序表都标 `verified`。
 
@@ -836,7 +886,7 @@ result = run_transfer(store=store, manager=manager, run_dir=run_dir,
 | `test_file` | 本次新文件（`path` / `filename` / `size_bytes` / `sha256` / `token`） |
 | `training` | 训练基线（artifact、分享链接、SHA-256、大小、下载哈希），与回放分列 |
 | `failed_step` | 失败步骤：`step` / `action` / `selector` / `frame` / `error_code` / `error` |
-| `verification` | 下载校验详情（存在、非 HTML、字节数、SHA-256、原因） |
+| `verification` | 下载校验详情（存在、字节数、SHA-256、`is_html` 诊断标记、原因） |
 
 **运行模式**
 

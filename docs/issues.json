@@ -67,19 +67,25 @@
     "id": "F09",
     "priority": "P2",
     "finding": "verify_file 在比较哈希前一律拒绝 HTML，原文件就是合法 HTML 时即使字节和 SHA-256 完全一致仍失败",
-    "recommendation": "先验证受信原始文件的哈希；准确匹配时支持原始 HTML 文件，错误响应仍因哈希不符被拒。若产品只支持文本探针，则显式声明支持格式并限制入口，不把通用 file_path 能力宣传为任意文件"
+    "recommendation": "先验证受信原始文件的哈希；准确匹配时支持原始 HTML 文件，错误响应仍因哈希不符被拒。若产品只支持文本探针，则显式声明支持格式并限制入口，不把通用 file_path 能力宣传为任意文件",
+    "status": "fixed",
+    "fixed_by": "T04 (2026-12-05)"
   },
   {
     "id": "F10",
     "priority": "P2",
     "finding": "OperationSequence.problems 未检查 schema_version，999 版本按 v2 执行语义被无声接受",
-    "recommendation": "统一解析和执行时拒绝不支持的版本，或实现显式迁移；新入口只接受当前版本，旧加载器仍需修复"
+    "recommendation": "统一解析和执行时拒绝不支持的版本，或实现显式迁移；新入口只接受当前版本，旧加载器仍需修复",
+    "status": "fixed",
+    "fixed_by": "T04 (2026-12-05)"
   },
   {
     "id": "F11",
     "priority": "P2",
     "finding": "full/execute/download/重训不会使用模型，plan 后 --plan 仅 execute 接受，full 明确拒绝。对规则无法应对站点，无法用一条 full 命令完成任务原设想的 LLM 辅助训练",
-    "recommendation": "为 train_upload/train_download 注入统一规划器，full 支持已校验计划或多轮候选规划；沿用预算和校验，replay 仍不调用模型。增加模型模拟到 full 的完整集成测试，再做有明确预算的供应商 smoke"
+    "recommendation": "为 train_upload/train_download 注入统一规划器，full 支持已校验计划或多轮候选规划；沿用预算和校验，replay 仍不调用模型。增加模型模拟到 full 的完整集成测试，再做有明确预算的供应商 smoke",
+    "status": "fixed",
+    "fixed_by": "T05 (2026-12-05)"
   },
   {
     "id": "F12",

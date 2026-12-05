@@ -854,9 +854,13 @@ def _looks_like_html(path: Path) -> bool:
 
 
 def verify_file(expected, downloaded_path: str | Path) -> dict:
-    """校验下载文件：存在、非空、不是 HTML、字节数与 SHA-256 一致。
+    """校验下载文件：存在、非空、字节数与 SHA-256 一致。
 
-    HTTP 200、按钮点击成功、文件名相同都不算证据；只有字节和哈希算。
+    **先比哈希，再谈类型**：HTTP 200、按钮点击成功、文件名相同都不算证据；
+    但内容是不是 HTML 也不能先验地否定——原文件本身可能就是合法 HTML。
+    只要字节数与 SHA-256 与受信原文件一致，任意格式（含 HTML）都算通过；
+    哈希不符的 HTML 错误页仍会因哈希/字节不一致被拒。
+    缺少期望 SHA-256 时一律失败：字节数不足以下结论。
     """
     exp = FileExpectation.coerce(expected)
     result = {
@@ -886,20 +890,23 @@ def verify_file(expected, downloaded_path: str | Path) -> dict:
     if size == 0:
         result["reasons"].append("文件为空")
         return result
-    if _looks_like_html(path):
-        result["is_html"] = True
-        result["reasons"].append("下载内容是 HTML 页面，不是文件")
-        return result
 
+    # F09：先算哈希。内容类型只作诊断信息，不作为独立的否决条件。
     actual = _sha256_file(path)
     result["sha256"] = actual
+    is_html = _looks_like_html(path)
+    result["is_html"] = is_html
+
     if exp.size_bytes and size != exp.size_bytes:
         result["reasons"].append(f"字节数不一致: 期望 {exp.size_bytes} 实际 {size}")
     if not exp.sha256:
         # 只有字节数不足以下结论：同尺寸的错文件也会通过。契约要求必须给 SHA-256。
         result["reasons"].append("缺少期望的 SHA-256，无法确认文件正确性（字节数不足以下结论）")
     elif actual.lower() != exp.sha256.lower():
-        result["reasons"].append(f"SHA-256 不一致: 期望 {exp.sha256[:16]}… 实际 {actual[:16]}…")
+        html_note = "（内容是 HTML 页面，与期望文件不一致）" if is_html else ""
+        result["reasons"].append(
+            f"SHA-256 不一致: 期望 {exp.sha256[:16]}… 实际 {actual[:16]}…{html_note}"
+        )
     result["ok"] = not result["reasons"]
     return result
 
@@ -927,11 +934,21 @@ def _download_filename(headers: dict, url: str) -> str:
     return name or "download.bin"
 
 
-def download_direct(session, url: str, save_dir: str | Path, timeout_ms: int = 60000) -> str:
+def download_direct(
+    session,
+    url: str,
+    save_dir: str | Path,
+    timeout_ms: int = 60000,
+    expected_sha256: str = "",
+) -> str:
     """直接 GET 文件地址并落盘（用于「链接本身就是文件响应」的站点）。
 
     使用上下文自带的 request，因此仍带该上下文的 Cookie；
-    返回 HTML 页面、4xx/5xx、空响应一律报错，不写文件。
+    4xx/5xx、空响应一律报错，不写文件。
+
+    text/html 默认视为落地页并拒绝（真正的下载通常带 attachment）。
+    例外：调用方给出受信原文件哈希且响应体哈希**精确匹配**时，说明原始产物
+    本身就是 HTML，允许落盘；后续 verify 步骤仍会按同一哈希复核（F09）。
     """
     directory = Path(save_dir)
     directory.mkdir(parents=True, exist_ok=True)
@@ -958,10 +975,14 @@ def download_direct(session, url: str, save_dir: str | Path, timeout_ms: int = 6
     if not body:
         raise InvalidDownloadError("响应体为空，不是文件")
     if "text/html" in ctype and "attachment" not in disposition.lower():
-        raise InvalidDownloadError(
-            "服务器返回 HTML 页面而不是文件",
-            "该链接可能是需要点击的落地页，应使用 download 动作点击而不是直接请求",
+        trusted = bool(expected_sha256) and (
+            hashlib.sha256(body).hexdigest().lower() == expected_sha256.lower()
         )
+        if not trusted:
+            raise InvalidDownloadError(
+                "服务器返回 HTML 页面而不是文件",
+                "该链接可能是需要点击的落地页，应使用 download 动作点击而不是直接请求",
+            )
 
     from training.browser import _unique_download_path
 
@@ -1299,7 +1320,13 @@ def _dispatch_step(
                 save_dir=str(save_dir),
             )
         else:
-            path = download_direct(session, resolved, save_dir, timeout_ms=timeout)
+            path = download_direct(
+                session,
+                resolved,
+                save_dir,
+                timeout_ms=timeout,
+                expected_sha256=str(variables.get("ORIGINAL_SHA256") or ""),
+            )
         variables["DOWNLOADED_FILE"] = path
         return
     if action == "verify":
@@ -1478,6 +1505,7 @@ def train_upload(
     manager,
     store,
     sequence: OperationSequence | None = None,
+    planner=None,
     run_dir: str | Path,
     output_dir: str | Path | None = None,
     entry_url: str = "",
@@ -1487,7 +1515,8 @@ def train_upload(
 ) -> dict:
     """对单个站点做一次真实上传训练。
 
-    ``sequence`` 为空时先规划；否则直接执行给定次序表（用于执行导出的计划）。
+    ``sequence`` 为空时用统一规划器生成计划（``planner`` 为 None 时按配置构建，
+    无 key 则只用规则）；否则直接执行给定次序表（用于执行导出的计划）。
     ``run_mode`` 只影响运行记录的分类（训练 / 重训），不改变执行逻辑。
     返回可直接写入 ``run_summary.json`` 的结果字典。
     """
@@ -1518,6 +1547,7 @@ def train_upload(
         "artifact_id": "",
         "test_file": {},
         "sequence": {},
+        "planning": {},
         "execution": {},
         "evidence_dir": str(evidence_dir),
         "elapsed": 0.0,
@@ -1598,11 +1628,26 @@ def train_upload(
 
         # ---- 规划（未给定次序表时）----
         if seq is None:
-            from training.analyzer import plan_upload
+            from training.analyzer import Planner, llm_stats
 
-            plan_outcome = plan_upload(
+            active = planner if planner is not None else Planner.from_config()
+            before_stats = llm_stats()
+            plan_outcome = active.plan_upload(
                 site_url=entry, domain=domain, snapshot=snapshot, session=session,
             )
+            after_stats = llm_stats()
+            result["planning"] = {
+                "source": plan_outcome.source,
+                "model_enabled": bool(active.model_enabled),
+                "llm_rounds": plan_outcome.llm_rounds,
+                "llm_error": plan_outcome.llm_error,
+                "rule_error": plan_outcome.rule_error,
+                "llm_calls": max(0, after_stats["calls"] - before_stats["calls"]),
+                "budget_rejected": max(
+                    0, after_stats["budget_rejected"] - before_stats["budget_rejected"]
+                ),
+                "candidates": plan_outcome.candidates,
+            }
             seq = plan_outcome.seq
             if seq is None:
                 code = "NO_UPLOAD_ENTRY" if plan_outcome.skip_reason == "NO_UPLOAD_ENTRY" else "INVALID_PLAN"
@@ -1614,6 +1659,8 @@ def train_upload(
                     error=plan_outcome.skip_reason or plan_outcome.rule_error,
                 )
                 return result
+        else:
+            result["planning"] = {"source": "external", "model_enabled": False, "llm_rounds": 0}
 
         seq.note = (
             f"上传实测 run={run_id}；仅验证到分享页可达，未做下载校验"
@@ -1952,6 +1999,7 @@ def _train_download(
     *,
     manager,
     store,
+    planner=None,
     run_dir: str | Path,
     output_dir: str | Path | None = None,
     artifact_id: str = "",
@@ -1999,6 +2047,7 @@ def _train_download(
         "link_policy": {},
         "storage_policy": "",
         "sequence": {},
+        "planning": {},
         "execution": {},
         "evidence_dir": str(evidence_dir),
         "elapsed": 0.0,
@@ -2084,11 +2133,26 @@ def _train_download(
         _screenshot(session, evidence_dir / "01-share-page.png")
         _write_json(evidence_dir / "download-policy.json", link_policy)
 
-        from training.analyzer import plan_download
+        from training.analyzer import Planner, llm_stats
 
-        outcome = plan_download(
+        active = planner if planner is not None else Planner.from_config()
+        before_stats = llm_stats()
+        outcome = active.plan_download(
             site_url=entry, domain=domain, snapshot=snapshot, share_url=share,
         )
+        after_stats = llm_stats()
+        result["planning"] = {
+            "source": outcome.source,
+            "model_enabled": bool(active.model_enabled),
+            "llm_rounds": outcome.llm_rounds,
+            "llm_error": outcome.llm_error,
+            "rule_error": outcome.rule_error,
+            "llm_calls": max(0, after_stats["calls"] - before_stats["calls"]),
+            "budget_rejected": max(
+                0, after_stats["budget_rejected"] - before_stats["budget_rejected"]
+            ),
+            "candidates": outcome.candidates,
+        }
         seq = outcome.seq
         if seq is None:
             code = "NO_DOWNLOAD_ENTRY"

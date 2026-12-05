@@ -22,6 +22,7 @@ import re
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Any
 from urllib.parse import urlsplit
 
 from training.browser import PageSnapshot
@@ -107,6 +108,7 @@ class PlanOutcome:
     candidates: int = 0
     language: str = ""
     language_evidence: str = ""
+    llm_rounds: int = 0                  # 实际尝试模型的轮数（0=未调用）
     details: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -119,9 +121,67 @@ class PlanOutcome:
             "candidates": self.candidates,
             "language": self.language,
             "language_evidence": self.language_evidence,
+            "llm_rounds": self.llm_rounds,
             "details": self.details,
             "steps": [s.to_dict() for s in (self.seq.steps if self.seq else [])],
         }
+
+
+# --------------------------------------------------------------------------- #
+# 统一规划器
+# --------------------------------------------------------------------------- #
+def _is_budget_error(llm_error: str) -> bool:
+    """预算用尽时不再重试，直接降级到规则（避免多轮空耗）。"""
+    text = (llm_error or "").lower()
+    return "modelbudgetexceeded" in text or "预算" in text
+
+
+@dataclass
+class Planner:
+    """上传/下载共用的规划入口：预算、模型、规则与结构校验都在这一层。
+
+    ``llm_call`` 为 ``None`` 时只用规则；``Planner.from_config()`` 会按环境变量
+    决定是否启用模型。执行器默认注入它，因此 ``full`` / ``download`` / 重训
+    与 ``plan`` 使用同一套预算与校验；回放路径不经过它，永远不调用模型。
+    """
+
+    llm_call: Any = None
+    policy: PlanPolicy = field(default_factory=PlanPolicy)
+    plan_rounds: int = 2
+
+    @classmethod
+    def from_config(cls, plan_rounds: int = 2) -> "Planner":
+        return cls(llm_call=make_llm_call(), plan_rounds=plan_rounds)
+
+    @classmethod
+    def rules_only(cls) -> "Planner":
+        return cls(llm_call=None, plan_rounds=0)
+
+    @property
+    def model_enabled(self) -> bool:
+        return self.llm_call is not None
+
+    def describe(self) -> dict:
+        return {
+            "model_enabled": self.model_enabled,
+            "plan_rounds": self.plan_rounds,
+            "policy": {
+                "max_steps": self.policy.max_steps,
+                "max_prompt_candidates": self.policy.max_prompt_candidates,
+            },
+        }
+
+    def plan_upload(self, **kwargs) -> PlanOutcome:
+        kwargs.setdefault("llm_call", self.llm_call)
+        kwargs.setdefault("policy", self.policy)
+        kwargs.setdefault("rounds", self.plan_rounds)
+        return plan_upload(**kwargs)
+
+    def plan_download(self, **kwargs) -> PlanOutcome:
+        kwargs.setdefault("llm_call", self.llm_call)
+        kwargs.setdefault("policy", self.policy)
+        kwargs.setdefault("rounds", self.plan_rounds)
+        return plan_download(**kwargs)
 
 
 # --------------------------------------------------------------------------- #
@@ -560,10 +620,16 @@ def plan_upload(
     executed: list[dict] | None = None,
     last_failure: str = "",
     policy: PlanPolicy | None = None,
+    rounds: int = 1,
 ) -> PlanOutcome:
-    """生成上传计划。``session`` 仅在需要站内导航/探索时使用，可为 None。"""
+    """生成上传计划。``session`` 仅在需要站内导航/探索时使用，可为 None。
+
+    ``rounds`` 是模型的有限轮数（1-3）：第一轮不合法时，把失败原因作为
+    ``last_failure`` 再问一次；预算用尽立即停止，不空转。
+    """
     policy = policy or PlanPolicy()
     executed = executed or []
+    rounds = max(1, min(int(rounds or 1), 3))
     language, evidence = detect_language(snapshot)
     outcome = PlanOutcome(language=language, language_evidence=evidence)
 
@@ -589,26 +655,32 @@ def plan_upload(
         )
     ] + nav_steps
 
-    # 1) 先试模型（若配置）
+    # 1) 先试模型（若配置）；有限轮，失败原因带入下一轮
     if llm_call is not None:
-        seq, llm_error = _try_llm(
-            "upload",
-            site_url,
-            domain,
-            final_snapshot,
-            candidates,
-            llm_call=llm_call,
-            executed=executed + route,
-            last_failure=last_failure,
-            policy=policy,
-            prefix=prefix,
-        )
-        if seq is not None:
-            outcome.seq = seq
-            outcome.source = "llm"
-            outcome.details["prefix_steps"] = len(prefix)
-            return outcome
-        outcome.llm_error = llm_error
+        errors: list[str] = []
+        for attempt in range(rounds):
+            outcome.llm_rounds = attempt + 1
+            seq, llm_error = _try_llm(
+                "upload",
+                site_url,
+                domain,
+                final_snapshot,
+                candidates,
+                llm_call=llm_call,
+                executed=executed + route,
+                last_failure=last_failure or (errors[-1] if errors else ""),
+                policy=policy,
+                prefix=prefix,
+            )
+            if seq is not None:
+                outcome.seq = seq
+                outcome.source = "llm"
+                outcome.details["prefix_steps"] = len(prefix)
+                return outcome
+            errors.append(llm_error)
+            if _is_budget_error(llm_error) or llm_call is None:
+                break
+        outcome.llm_error = " / ".join(e for e in errors if e)
         outcome.source = "rule_fallback"
     else:
         outcome.source = "rule"
@@ -642,6 +714,7 @@ def plan_download(
     share_url: str = "",
     llm_call=None,
     policy: PlanPolicy | None = None,
+    rounds: int = 1,
 ) -> PlanOutcome:
     """生成下载计划。
 
@@ -649,6 +722,7 @@ def plan_download(
     下载必须从真实上传得到的分享页出发，这是 Step6 的输入要求。
     """
     policy = policy or PlanPolicy()
+    rounds = max(1, min(int(rounds or 1), 3))
     language, evidence = detect_language(snapshot)
     outcome = PlanOutcome(language=language, language_evidence=evidence)
 
@@ -672,23 +746,29 @@ def plan_download(
     ]
 
     if llm_call is not None:
-        seq, llm_error = _try_llm(
-            "download",
-            site_url,
-            domain,
-            snapshot,
-            candidates,
-            llm_call=llm_call,
-            executed=[],
-            last_failure="",
-            policy=policy,
-            prefix=prefix,
-        )
-        if seq is not None:
-            outcome.seq = seq
-            outcome.source = "llm"
-            return outcome
-        outcome.llm_error = llm_error
+        errors: list[str] = []
+        for attempt in range(rounds):
+            outcome.llm_rounds = attempt + 1
+            seq, llm_error = _try_llm(
+                "download",
+                site_url,
+                domain,
+                snapshot,
+                candidates,
+                llm_call=llm_call,
+                executed=[],
+                last_failure=errors[-1] if errors else "",
+                policy=policy,
+                prefix=prefix,
+            )
+            if seq is not None:
+                outcome.seq = seq
+                outcome.source = "llm"
+                return outcome
+            errors.append(llm_error)
+            if _is_budget_error(llm_error):
+                break
+        outcome.llm_error = " / ".join(e for e in errors if e)
         outcome.source = "rule_fallback"
 
     steps, skip_reason = _rule_download_steps(candidates)

@@ -30,7 +30,13 @@ from typing import Any, Iterator, Optional
 
 from training.config import CONFIG
 from training.errors import PlanValidationError
-from training.models import Condition, OperationSequence, OperationStep, SCHEMA_VERSION
+from training.models import (
+    Condition,
+    OperationSequence,
+    OperationStep,
+    SCHEMA_VERSION,
+    UnsupportedSchemaVersion,
+)
 
 #: 迁移时旧表改名后的名字，仅供审计
 LEGACY_SERVICES = "services_legacy_step1"
@@ -700,12 +706,29 @@ def _same_steps(steps_json: str, steps: list[OperationStep]) -> bool:
 
 
 def _row_to_sequence(row: sqlite3.Row) -> OperationSequence:
-    seq = OperationSequence.from_json(row["steps_json"])
+    try:
+        seq = OperationSequence.from_json(row["steps_json"])
+    except UnsupportedSchemaVersion as exc:
+        # 旧加载器路径（库内 JSON）同样拒绝未知版本，并给出可操作的提示，
+        # 不让 ValueError 直接冒泡成 traceback。
+        raise PlanValidationError(
+            f"次序表 {row['sequence_id']} 的 steps_json 使用了不支持的 schema_version"
+            f"（{exc.version!r}，当前仅支持 {SCHEMA_VERSION}）",
+            "重新导出/迁移该次序表；未知版本不能按当前语义执行",
+        ) from exc
     seq.sequence_id = row["sequence_id"]
     seq.service_id = row["service_id"]
     seq.seq_type = row["seq_type"]
     seq.version = int(row["version"])
-    seq.schema_version = int(row["schema_version"])
+    # 列上的版本是库内权威值：JSON 体与列不一致时同样拒绝，避免绕过检查。
+    column_version = int(row["schema_version"])
+    if column_version != SCHEMA_VERSION or seq.schema_version != SCHEMA_VERSION:
+        raise PlanValidationError(
+            f"次序表 {row['sequence_id']} 的 schema_version 不受支持"
+            f"（列 {column_version} / JSON 体 {seq.schema_version}，当前仅支持 {SCHEMA_VERSION}）",
+            "未知版本不能按当前语义执行；先迁移或重新生成",
+        )
+    seq.schema_version = column_version
     seq.source = row["source"]
     seq.status = row["status"]
     seq.created_at = row["created_at"] or ""

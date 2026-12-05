@@ -271,7 +271,8 @@ def _planner() -> dict:
 
 
 def train_one(manager, service: dict, plans_dir: Path, store,
-              explore: bool = False, test_file: str = "") -> dict:
+              explore: bool = False, test_file: str = "",
+              plan_rounds: int = 1) -> dict:
     """对单个站点跑一次规划：一个站点一个独立 context，观察完即释放。"""
     result = {
         "url": service["url"],
@@ -312,6 +313,7 @@ def train_one(manager, service: dict, plans_dir: Path, store,
             test_file=test_file,
             explore=explore,
             llm_call=planner["llm"],
+            rounds=plan_rounds,
         )
 
         # 语言判断与搜索来源分开存：language 来自页面，search_keyword 来自采集清单
@@ -643,6 +645,7 @@ def run_batch_plan(args: argparse.Namespace) -> int:
             r = train_one(
                 manager, service, plans_dir, store,
                 explore=args.explore, test_file=args.test_file or "",
+                plan_rounds=getattr(args, "plan_rounds", 2),
             )
             after = llm_stats()
             if r["status"] == "planned":
@@ -764,9 +767,10 @@ def run_batch_full(args: argparse.Namespace) -> int:
         _finalize_batch(store, batch_id, summary_path, meta)
         return 0
 
-    from training.analyzer import llm_stats
+    from training.analyzer import Planner, llm_stats
     from training.browser import SessionManager
 
+    planner = Planner.from_config(plan_rounds=getattr(args, "plan_rounds", 2))
     service_map = _load_keys(services_from_batch(store, batch_id) or loaded.services)
     for service in loaded.services:
         service_map.setdefault(service["url"], service)
@@ -795,7 +799,7 @@ def run_batch_full(args: argparse.Namespace) -> int:
             usable, why = _artifact_reusable(manager, artifact, service)
             if usable:
                 down = train_download(
-                    service, artifact, manager=manager, store=store,
+                    service, artifact, manager=manager, store=store, planner=planner,
                     run_dir=run_dir, output_dir=run_dir.parent.parent,
                     timeout_ms=int(args.download_timeout * 1000),
                 )
@@ -828,7 +832,7 @@ def run_batch_full(args: argparse.Namespace) -> int:
 
         up = train_upload(
             service, test_file=args.test_file or "",
-            manager=manager, store=store, run_dir=run_dir,
+            manager=manager, store=store, planner=planner, run_dir=run_dir,
             output_dir=run_dir.parent.parent,
             link_timeout_ms=int(args.link_timeout * 1000),
         )
@@ -876,7 +880,7 @@ def run_batch_full(args: argparse.Namespace) -> int:
         write_checkpoint(store, batch_id, checkpoint_path)
         artifact = store.get_artifact(new_artifact_id) if new_artifact_id else None
         down = train_download(
-            service, artifact, manager=manager, store=store,
+            service, artifact, manager=manager, store=store, planner=planner,
             run_dir=run_dir, output_dir=run_dir.parent.parent,
             timeout_ms=int(args.download_timeout * 1000),
         )
@@ -1045,6 +1049,7 @@ def run_plan(args: argparse.Namespace) -> int:
             r = train_one(
                 manager, service, plans_dir, store,
                 explore=args.explore, test_file=args.test_file or "",
+                plan_rounds=getattr(args, "plan_rounds", 2),
             )
             results.append(r)
             up, down = r["upload"], r["download"]
@@ -1226,17 +1231,25 @@ def _load_plan_file(path: str):
     if not plan_path.is_file():
         raise InputError(f"次序表文件不存在: {plan_path}", "先用 --mode plan 生成并导出上传计划")
     try:
-        return OperationSequence.from_json(plan_path.read_text(encoding="utf-8"))
+        seq = OperationSequence.from_json(plan_path.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         raise InputError(
             f"无法解析次序表: {plan_path} ({type(exc).__name__}: {exc})",
             "只接受 training/models.py 导出的 JSON",
         ) from exc
+    problems = seq.problems()
+    if problems:
+        raise InputError(
+            f"次序表未通过校验: {plan_path.name}（{' / '.join(problems[:5])}）",
+            "先重新导出或修复计划；未知版本/非法步骤不会被执行",
+        )
+    return seq
 
 
 def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
     """真实上传训练；``with_download=True`` 时紧接着做下载与哈希校验（Step6）。"""
-    from training import store
+    from training import budget, store
+    from training.analyzer import Planner
     from training.browser import SessionManager
     from training.executor import train_download, train_upload
 
@@ -1252,11 +1265,9 @@ def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
             "请用 --url 或 --limit 限定站点范围",
             "例如 --url hostize.com 或 --limit 3；批量执行在 Step8 提供",
         )
-    if with_download and args.plan_path:
-        raise InputError(
-            "--plan 只执行已有上传次序表，不能同时做下载校验",
-            "完整流程请用 --mode full --url <站点>",
-        )
+
+    budget.configure(args.llm_max_calls or CONFIG.get("llm_max_calls") or 0)
+    planner = Planner.from_config(plan_rounds=getattr(args, "plan_rounds", 2))
 
     if args.output_dir:
         set_output_dir(args.output_dir)
@@ -1308,10 +1319,12 @@ def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
     print(f"[运行] 数据库: {CONFIG['db_path']}")
     print(f"[运行] 输出目录: {run_dir}")
     print(
-        "[运行] 模式: {}（{}；测试文件 {}）".format(
+        "[运行] 模式: {}（{}；测试文件 {}；规划器 {}）".format(
             "full：上传 + 下载校验" if with_download else "execute：真实上传",
             "上传方页面关闭后在新上下文下载" if with_download else "只上传，不下载",
             Path(args.test_file).name if args.test_file else "自动生成",
+            "模型+规则（上限 {} 轮）".format(getattr(args, "plan_rounds", 2))
+            if planner.model_enabled else "仅规则（无模型 key）",
         )
     )
 
@@ -1326,6 +1339,7 @@ def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
                 manager=manager,
                 store=store,
                 sequence=seq,
+                planner=planner,
                 run_dir=run_dir,
                 output_dir=output_dir,
                 entry_url=service.get("url", ""),
@@ -1337,6 +1351,7 @@ def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
                     r["download"] = train_download(
                         service, artifact,
                         manager=manager, store=store,
+                        planner=planner,
                         run_dir=run_dir, output_dir=output_dir,
                         timeout_ms=int(args.download_timeout * 1000),
                     )
@@ -1471,11 +1486,15 @@ def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
 
 def run_download(args: argparse.Namespace) -> int:
     """从真实分享链接下载并校验文件（Step6），复用 Step5 的测试文件记录。"""
-    from training import store
+    from training import budget, store
+    from training.analyzer import Planner
     from training.browser import SessionManager
     from training.executor import service_from_artifact, train_download
 
     _check_browser_deps()
+
+    budget.configure(args.llm_max_calls or CONFIG.get("llm_max_calls") or 0)
+    planner = Planner.from_config(plan_rounds=getattr(args, "plan_rounds", 2))
 
     if args.output_dir:
         set_output_dir(args.output_dir)
@@ -1532,6 +1551,12 @@ def run_download(args: argparse.Namespace) -> int:
     print(f"[运行] 输出目录: {run_dir}")
     print(f"[运行] 分享链接: {artifact.get('share_url', '')}")
     print(f"[运行] 期望 SHA-256: {str(artifact.get('sha256_original') or '')[:16]}…")
+    print(
+        "[运行] 规划器: {}".format(
+            f"模型+规则（上限 {getattr(args, 'plan_rounds', 2)} 轮）"
+            if planner.model_enabled else "仅规则（无模型 key）"
+        )
+    )
 
     manager = SessionManager()
     started_at = datetime.now().isoformat(timespec="seconds")
@@ -1541,6 +1566,7 @@ def run_download(args: argparse.Namespace) -> int:
             artifact,
             manager=manager,
             store=store,
+            planner=planner,
             run_dir=run_dir,
             output_dir=output_dir,
             artifact_id=args.artifact_id or "",
@@ -1954,6 +1980,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--llm-max-calls", type=int, default=0,
         help="本次运行的模型调用上限；0=不限。超限后降级到规则并记录 LLM_BUDGET_EXCEEDED",
     )
+    parser.add_argument(
+        "--plan-rounds", type=int, default=2,
+        help="模型规划的最多轮数 1-3（默认 2）；第一轮不合法时带失败原因再问一次",
+    )
     parser.add_argument("--headed", action="store_true", help="显示浏览器窗口（调试用）")
     return parser
 
@@ -1989,6 +2019,9 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     if args.llm_max_calls < 0:
         print("[错误] --llm-max-calls 不能为负数", file=sys.stderr)
+        return 3
+    if args.plan_rounds < 1 or args.plan_rounds > 3:
+        print("[错误] --plan-rounds 取值范围 1-3（默认 2）", file=sys.stderr)
         return 3
 
     try:
