@@ -37,7 +37,9 @@ hash_match → db_runs_recorded``
     python -m training.verify_all --db training/output/_acceptance/live_full/training.db \
         --output-dir training/output/verify_runs
 
-退出码：0 = 无失败（允许有跳过）；7 = 有失败用例；3 = 输入不可用。
+退出码：0 = passed，或有通过且仅含业务允许的跳过（状态 incomplete）；
+8 = 未充分测试（没有执行/没有通过/存在阻塞）；7 = 有失败用例；3 = 输入不可用。
+离线模式只做静态预检、不执行回放，因此不会返回 0。
 """
 
 from __future__ import annotations
@@ -46,11 +48,12 @@ import argparse
 import csv
 import hashlib
 import json
+import sqlite3
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 if __package__ in (None, ""):  # pragma: no cover - 仅直接执行脚本时触发
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -62,6 +65,9 @@ from training.loader import load_services
 from training.replay import replay_download, replay_upload
 
 EXIT_FAILED = 7
+#: 没有执行到任何用例、没有通过用例，或存在被阻塞的站点：属于「未充分测试」，
+#: 不能当成验收成功（F07）。跳过项在业务允许时仍可返回 0，但报告状态为 incomplete。
+EXIT_INCOMPLETE = 8
 
 #: 必需检查项（顺序即报告顺序）；每个用例固定 8 项，便于横向比较
 CHECKS = (
@@ -74,9 +80,6 @@ CHECKS = (
     ("hash_match", "下载文件字节数与 SHA-256 与原文件一致"),
     ("db_runs_recorded", "runs 表记录成功且证据目录存在"),
 )
-
-#: 静态模式执行的检查（不联网）
-STATIC_COUNT = 3
 
 #: 测试文件默认字节数（与训练时一致，便于对比）
 DEFAULT_FILE_SIZE = 2048
@@ -98,7 +101,61 @@ def _sha256_text(text: str) -> str:
 
 
 def _norm_url(url: str) -> str:
-    return str(url or "").strip().rstrip("/").lower()
+    """规范化 URL 用于**关联**，保留路径与查询的大小写（F04）。
+
+    只归一化不影响服务身份的差异：scheme/hostname 小写、去掉默认端口、
+    去掉片段、把空路径视作 ``/``、去掉非根路径的尾部斜杠。
+    路径与查询参数必须原样保留：``/Upload?k=A`` 和 ``/upload?k=a`` 是两个入口，
+    按域名回退会把 A 的验收写成 B 的结果，所以宁可不匹配也不猜。
+    """
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    if "://" not in text:
+        # 域名/别名写法（如 --only hostize.com）：host 本身不区分大小写
+        return text.rstrip("/").lower()
+    try:
+        parts = urlsplit(text)
+        port = parts.port
+    except ValueError:
+        return text
+    scheme = (parts.scheme or "").lower()
+    host = (parts.hostname or "").lower()
+    if not scheme or not host:
+        return text
+    default_port = (scheme == "http" and port == 80) or (scheme == "https" and port == 443)
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
+    path = parts.path or "/"
+    if path != "/":
+        path = path.rstrip("/") or "/"
+    return urlunsplit((scheme, netloc, path, parts.query, ""))
+
+
+def _match_service(
+    url: str,
+    by_url: dict,
+    by_domain: dict,
+    *,
+    allow_domain_alias: bool = False,
+) -> dict | None:
+    """按**完整规范化入口**精确关联服务（F04）。
+
+    默认不做同域回退：同一域名下的不同路径/查询是不同服务入口，按域名兜底会把
+    针对 A 的验收记到 B 头上。只有调用方显式 ``allow_domain_alias=True``（明确的
+    别名映射场景）时才使用域名索引。
+    """
+    hit = by_url.get(_norm_url(url))
+    if hit:
+        return hit
+    if not allow_domain_alias:
+        return None
+    domain = (urlsplit(url).hostname or "").lower()
+    if domain.startswith("www."):
+        domain = domain[4:]
+    for key, row in by_domain.items():
+        if key == domain or key == f"www.{domain}":
+            return row
+    return None
 
 
 def _safe_name(text: str) -> str:
@@ -139,13 +196,27 @@ def make_probe_file(
     }
 
 
-def _check(name: str, ok: bool, reason: str = "", detail: dict | None = None) -> dict:
+def _check(
+    name: str,
+    ok: bool,
+    reason: str = "",
+    detail: dict | None = None,
+    *,
+    executed: bool = True,
+) -> dict:
     return {
         "name": name,
         "ok": bool(ok),
         "reason": "" if ok else (reason or "未通过"),
         "detail": detail or {},
+        # 未执行的检查不计入分母，也不算失败（F06）；由 visible_checks 统一过滤
+        "executed": bool(executed),
     }
+
+
+def visible_checks(case: dict) -> list[dict]:
+    """本用例真正执行过的检查项；CSV、JSON、Markdown 与汇总共用同一口径。"""
+    return [c for c in (case.get("checks") or []) if c.get("executed", True)]
 
 
 # --------------------------------------------------------------------------- #
@@ -161,19 +232,6 @@ def _service_index(store) -> tuple[dict[str, dict], dict[str, dict]]:
         if domain:
             by_domain.setdefault(domain, row)
     return by_url, by_domain
-
-
-def _match_service(url: str, by_url: dict, by_domain: dict) -> dict | None:
-    hit = by_url.get(_norm_url(url))
-    if hit:
-        return hit
-    domain = (urlsplit(url).hostname or "").lower()
-    if domain.startswith("www."):
-        domain = domain[4:]
-    for key, row in by_domain.items():
-        if key == domain or key == f"www.{domain}":
-            return row
-    return None
 
 
 def build_cases(loaded, store, *, targets: list[str], limit: int | None) -> list[dict]:
@@ -223,7 +281,12 @@ def build_cases(loaded, store, *, targets: list[str], limit: int | None) -> list
 
 
 def _load_pair(store, service_id: str) -> tuple[dict, dict, list[str]]:
-    """读取当前上传/下载次序表；返回 (上传, 下载, 问题列表)。"""
+    """读取当前上传/下载次序表；返回 (上传, 下载, 问题列表)。
+
+    每张表都带 ``executable`` 标志（F01）：只有 status=verified、类型匹配、
+    结构校验通过且步骤非空时才是 True。``problems`` 记录原因，供报告展示；
+    调用方必须按 ``executable`` 判断，不能只看字典非空。
+    """
     pair: dict[str, dict] = {}
     problems: list[str] = []
     for seq_type in ("upload", "download"):
@@ -233,26 +296,36 @@ def _load_pair(store, service_id: str) -> tuple[dict, dict, list[str]]:
             pair[seq_type] = {}
             continue
         seq_problems = seq.problems()
+        wrong_type = str(getattr(seq, "seq_type", "") or "") != seq_type
         if seq.status != "verified":
             problems.append(f"{seq_type}:NOT_VERIFIED({seq.status})")
+        if wrong_type:
+            problems.append(f"{seq_type}:TYPE_MISMATCH({getattr(seq, 'seq_type', '')})")
         if seq_problems:
             problems.append(f"{seq_type}:INVALID({'; '.join(seq_problems[:3])})")
+        executable = (
+            seq.status == "verified"
+            and not wrong_type
+            and not seq_problems
+            and bool(seq.steps)
+        )
         pair[seq_type] = {
             "sequence_id": seq.sequence_id,
             "version": seq.version,
             "status": seq.status,
             "steps": len(seq.steps),
             "source": seq.source,
+            "executable": executable,
         }
     return pair.get("upload", {}), pair.get("download", {}), problems
 
 
 def _pad_checks(checks: list[dict], reason: str) -> None:
-    """把尚未执行的检查补成失败项，保证每个用例固定 8 项、分母一致。"""
+    """把尚未执行的检查补成「未执行」项：固定 8 项便于横向比较，但不进分母。"""
     done = {c["name"] for c in checks}
     for name, _desc in CHECKS:
         if name not in done:
-            checks.append(_check(name, False, reason))
+            checks.append(_check(name, False, reason, executed=False))
 
 
 # --------------------------------------------------------------------------- #
@@ -299,34 +372,37 @@ def run_case(
 
     upload_seq, download_seq, problems = _load_pair(store, service_id)
     result["sequence"] = {"upload": upload_seq, "download": download_seq, "problems": problems}
+    # F01：是否可执行只看 executable（verified + 类型 + 结构 + 非空），不看字典非空
+    upload_ok = bool(upload_seq.get("executable"))
+    download_ok = bool(download_seq.get("executable"))
     checks.append(
         _check(
             "sequence_upload_verified",
-            bool(upload_seq),
-            "；".join(p for p in problems if p.startswith("upload")) or "缺少上传次序表",
+            upload_ok,
+            "；".join(p for p in problems if p.startswith("upload")) or "上传次序表不可执行",
         )
     )
     checks.append(
         _check(
             "sequence_download_verified",
-            bool(download_seq),
-            "；".join(p for p in problems if p.startswith("download")) or "缺少下载次序表",
+            download_ok,
+            "；".join(p for p in problems if p.startswith("download")) or "下载次序表不可执行",
         )
     )
 
     if offline:
-        ok = bool(upload_seq) and bool(download_seq)
+        ok = upload_ok and download_ok
         _pad_checks(checks, "OFFLINE：静态模式不执行网络步骤")
         result.update(
             status="ready" if ok else "blocked",
-            reason="" if ok else "次序表缺失或未验证",
+            reason="" if ok else "次序表缺失、未验证或结构非法，静态检查不可就绪",
         )
         result["elapsed"] = round(time.time() - started, 2)
         return result
 
-    if not (upload_seq and download_seq):
-        _pad_checks(checks, "前置次序表不可用，未执行")
-        result.update(status="skipped", reason="NO_VERIFIED_SEQUENCE")
+    if not (upload_ok and download_ok):
+        _pad_checks(checks, "前置次序表不可执行（未验证/结构非法/类型不符），未启动浏览器")
+        result.update(status="skipped", reason="NO_EXECUTABLE_SEQUENCE")
         result["elapsed"] = round(time.time() - started, 2)
         return result
 
@@ -458,13 +534,11 @@ def summarize(cases: list[dict], *, offline: bool, listed: int) -> dict:
     skipped = [c for c in cases if c["status"] == "skipped"]
     ready = [c for c in cases if c["status"] == "ready"]
     blocked = [c for c in cases if c["status"] == "blocked"]
+    # F05：覆盖率按**独立 URL** 计数；--repeat 不能让覆盖率超过 100%
+    executed_urls = {c["url"] for c in executed}
 
-    def visible(case: dict) -> list[dict]:
-        # 静态模式只统计真正执行的检查项，避免把「未联网」算成失败
-        return case["checks"][:STATIC_COUNT] if offline else case["checks"]
-
-    checks_total = sum(len(visible(c)) for c in cases)
-    checks_passed = sum(1 for c in cases for check in visible(c) if check["ok"])
+    checks_total = sum(len(visible_checks(c)) for c in cases)
+    checks_passed = sum(1 for c in cases for check in visible_checks(c) if check["ok"])
 
     reasons: dict[str, int] = {}
     for case in cases:
@@ -476,6 +550,14 @@ def summarize(cases: list[dict], *, offline: bool, listed: int) -> dict:
 
     denominator = len(executed)
     overall = round(len(passed) / denominator, 4) if denominator else None
+
+    # F07：显式的通过/失败/未充分测试，不能把「全跳过/全阻塞」当成成功
+    if len(executed) - len(passed) > 0:
+        status = "failed"
+    elif blocked or not passed or skipped:
+        status = "incomplete"
+    else:
+        status = "passed"
 
     # 操作序列视角：上传/下载各算一条，单独报「条款级」通过率
     sequence_rows: list[dict] = []
@@ -506,10 +588,12 @@ def summarize(cases: list[dict], *, offline: bool, listed: int) -> dict:
 
     return {
         "mode": "offline" if offline else "live",
+        "status": status,
         "counts": {
             "listed_urls": listed,
             "cases": len(cases),
             "executed": len(executed),
+            "executed_urls": len(executed_urls),
             "passed": len(passed),
             "failed": len(executed) - len(passed),
             "skipped": len(skipped),
@@ -521,19 +605,19 @@ def summarize(cases: list[dict], *, offline: bool, listed: int) -> dict:
                 "value": overall,
                 "numerator": len(passed),
                 "denominator": denominator,
-                "formula": "通过用例数 ÷ 已执行用例数",
+                "formula": "通过用例数 ÷ 已执行用例数（重复执行计入分母）",
             },
             "check_pass_rate": {
                 "value": round(checks_passed / checks_total, 4) if checks_total else None,
                 "numerator": checks_passed,
                 "denominator": checks_total,
-                "formula": "通过检查项 ÷ 检查项总数",
+                "formula": "通过检查项 ÷ 已执行检查项（未执行项不计入）",
             },
             "coverage_rate": {
-                "value": round(len(executed) / listed, 4) if listed else None,
-                "numerator": len(executed),
+                "value": round(len(executed_urls) / listed, 4) if listed else None,
+                "numerator": len(executed_urls),
                 "denominator": listed,
-                "formula": "已执行用例数 ÷ 清单 URL 数",
+                "formula": "已执行独立 URL 数 ÷ 清单 URL 数（--repeat 不重复计数）",
             },
             "readiness_rate": {
                 "value": round((len(ready) / len(cases)), 4) if (offline and cases) else None,
@@ -558,20 +642,7 @@ def summarize(cases: list[dict], *, offline: bool, listed: int) -> dict:
                 "formula": "通过的序列数 ÷ 已执行序列数（上传/下载各算一条）",
             },
         },
-        "by_url": [
-            {
-                "url": c["url"],
-                "domain": c["domain"],
-                "status": c["status"],
-                "checks_passed": sum(1 for x in visible(c) if x["ok"]),
-                "checks_total": len(visible(c)),
-                "pass_rate": round(
-                    sum(1 for x in visible(c) if x["ok"]) / len(visible(c)), 4
-                ) if visible(c) else None,
-                "reason": c["reason"],
-            }
-            for c in cases
-        ],
+        "by_url": _by_url(cases),
     }
 
 
@@ -698,6 +769,40 @@ def _escapeless(text: str) -> str:
     return str(text or "").replace("|", "\\|").replace("\n", " ")
 
 
+def _by_url(cases: list[dict]) -> list[dict]:
+    """按 URL 聚合（F05）：--repeat 只增加 attempts，不增加分母条目。"""
+    order: list[str] = []
+    groups: dict[str, list[dict]] = {}
+    for case in cases:
+        url = case["url"]
+        if url not in groups:
+            groups[url] = []
+            order.append(url)
+        groups[url].append(case)
+
+    rows: list[dict] = []
+    for url in order:
+        group = groups[url]
+        checks = [c for case in group for c in visible_checks(case)]
+        passed = sum(1 for c in checks if c["ok"])
+        failed = any(case["status"] == "failed" for case in group)
+        statuses = [case["status"] for case in group]
+        rows.append(
+            {
+                "url": url,
+                "domain": group[0]["domain"],
+                "status": "failed" if failed else statuses[0],
+                "attempts": len(group),
+                "repeats": sorted({int(case.get("repeat") or 0) for case in group}),
+                "checks_passed": passed,
+                "checks_total": len(checks),
+                "pass_rate": round(passed / len(checks), 4) if checks else None,
+                "reason": next((case["reason"] for case in group if case["reason"]), ""),
+            }
+        )
+    return rows
+
+
 def write_reports(report: dict, out_dir: Path) -> dict[str, str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     json_path = out_dir / "report.json"
@@ -709,20 +814,23 @@ def write_reports(report: dict, out_dir: Path) -> dict[str, str]:
     with csv_path.open("w", encoding="utf-8-sig", newline="") as fh:
         writer = csv.writer(fh)
         writer.writerow(
-            ["url", "domain", "service_id", "status", "checks_passed", "checks_total",
-             "pass_rate", "reason", "upload_run_id", "download_run_id", "elapsed_seconds"]
+            ["url", "domain", "service_id", "status", "repeat", "checks_passed",
+             "checks_total", "pass_rate", "reason", "upload_run_id", "download_run_id",
+             "elapsed_seconds"]
         )
         for case in report["cases"]:
+            checks = visible_checks(case)
+            passed = sum(1 for c in checks if c["ok"])
             writer.writerow(
                 [
                     case["url"],
                     case["domain"],
                     case["service_id"],
                     case["status"],
-                    sum(1 for c in case["checks"] if c["ok"]),
-                    len(case["checks"]),
-                    sum(1 for c in case["checks"] if c["ok"]) / len(case["checks"])
-                    if case["checks"] else "",
+                    case.get("repeat", 0),
+                    passed,
+                    len(checks),
+                    round(passed / len(checks), 4) if checks else "",
                     case["reason"],
                     case["run_ids"].get("upload", ""),
                     case["run_ids"].get("download", ""),
@@ -735,6 +843,45 @@ def write_reports(report: dict, out_dir: Path) -> dict[str, str]:
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
+def _assert_schema_readable(db_path: Path) -> None:
+    """离线模式只读校验已有 schema（F08）：不建表、不迁移、不写 schema_meta。"""
+    uri = f"file:{db_path.as_posix()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+    except sqlite3.Error as exc:
+        raise InputError(f"无法只读打开数据库: {db_path}（{exc}）", "检查 --db 路径与文件权限")
+    try:
+        tables = {
+            row[0]
+            for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+    except sqlite3.Error as exc:
+        raise InputError(f"读取数据库结构失败: {exc}", "确认这是本项目的 SQLite 库")
+    finally:
+        conn.close()
+    missing = [t for t in ("services", "sequences") if t not in tables]
+    if missing:
+        raise InputError(
+            f"离线模式要求库中已有 {', '.join(missing)} 表（不会自动迁移）",
+            "先在线运行一次让库完成迁移，或显式执行迁移后再做离线检查",
+        )
+
+
+def _snapshot_db(source: Path, dest: Path) -> Path:
+    """用 SQLite backup API 生成在线验收的工作副本（F08）：源库只读，不被改写。"""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    src = sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True)
+    try:
+        out = sqlite3.connect(dest)
+        try:
+            src.backup(out)
+        finally:
+            out.close()
+    finally:
+        src.close()
+    return dest
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m training.verify_all",
@@ -760,7 +907,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--link-timeout", type=float, default=30.0, help="上传后等待分享链接的秒数")
     parser.add_argument("--nav-timeout", type=float, default=20.0, help="打开站点首页/分享页的导航超时秒数")
     parser.add_argument("--download-timeout", type=float, default=60.0, help="下载动作超时秒数")
-    parser.add_argument("--offline", action="store_true", help="只做静态检查，不启动浏览器")
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="只做静态检查，不启动浏览器；不执行回放，状态为 incomplete（退出码 8）",
+    )
     return parser
 
 
@@ -798,7 +948,17 @@ def main(argv: list[str] | None = None) -> int:
             CONFIG["nav_timeout_ms"] = int(args.nav_timeout * 1000)
 
         db_before = _sha256_file(CONFIG["db_path"])
-        store_module.init_db(backup_history=True)
+        snapshot_path = ""
+        if args.offline:
+            # F08：离线只读，绝不 init_db（不迁移、不写 schema_meta、不建表）
+            _assert_schema_readable(db_path)
+            CONFIG["db_path"] = str(db_path)
+        else:
+            # F08：在线默认快照隔离，回放产生的 runs/artifacts 只写工作副本
+            snapshot = _snapshot_db(db_path, run_dir / "db_snapshot.sqlite")
+            CONFIG["db_path"] = str(snapshot)
+            snapshot_path = str(snapshot)
+            store_module.init_db(backup_history=False)
 
         targets = [t.strip() for t in (args.only or "").split(",") if t.strip()]
         if args.only_file:
@@ -838,7 +998,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     result["repeat"] = rep
                     results.append(result)
-                    shown = result["checks"][:STATIC_COUNT] if args.offline else result["checks"]
+                    shown = visible_checks(result)
                     print(
                         f"[{index:>3}/{len(cases)}] rep={rep} {result['status']:<8} "
                         f"{result['domain']:<24} "
@@ -862,11 +1022,13 @@ def main(argv: list[str] | None = None) -> int:
                 "ordering": "source_row, url",
                 "input_file": str(input_path),
                 "input_sha256": _sha256_file(input_path),
-                "db_path": str(CONFIG["db_path"]),
+                "db_path": str(db_path),
                 "db_sha256": db_before,
-                "note": "数据库在回放后会刷新 last_passed_at，故只记录运行前指纹",
+                "db_snapshot": snapshot_path,
+                "note": "运行前指纹来自源库；在线模式在快照上回放，源库不被改写",
             },
             "totals": totals,
+            "status": totals["status"],
             "cases": results,
         }
         paths = write_reports(report, run_dir)
@@ -890,7 +1052,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[结果] JSON: {paths['json']}")
         print(f"[结果] Markdown: {paths['markdown']}")
         print(f"[结果] CSV: {paths['csv']}")
-        return EXIT_FAILED if counts["failed"] else 0
+        # F07：通过 / 失败 / 未充分测试三态；全跳过、全阻塞、零执行都不是成功
+        if counts["failed"]:
+            code = EXIT_FAILED
+        elif counts["blocked"] or not counts["executed_urls"] or not counts["passed"]:
+            code = EXIT_INCOMPLETE
+        else:
+            code = 0
+        print(
+            f"[结果] 状态: {totals['status']}；退出码 {code}"
+            + ("（存在跳过项：业务允许，但不报告为完整通过）" if code == 0 and counts["skipped"] else "")
+        )
+        return code
     except TrainingError as exc:
         print(f"[错误] {exc.render()}", file=sys.stderr)
         return exc.exit_code

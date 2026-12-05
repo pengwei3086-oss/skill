@@ -970,19 +970,30 @@ def download_direct(session, url: str, save_dir: str | Path, timeout_ms: int = 6
     return str(target)
 
 
+#: download.save_to 只允许这个变量；其它变量名、绝对路径、..、子目录一律拒绝（F03）
+ALLOWED_SAVE_TO = frozenset({"DOWNLOAD_DIR"})
+
+
 def _save_dir_for(step: OperationStep, variables: dict) -> Path:
-    """download 动作的落盘目录：只允许本次运行的 DOWNLOAD_DIR。"""
+    """download 动作的落盘目录：只允许本次运行的 DOWNLOAD_DIR（F03）。
+
+    手写 JSON 可以把 ``save_to`` 写成绝对路径、``..``、其他变量（如 ``TEST_FILE``）
+    或符号链接，把下载写到运行目录之外。这里只接受省略或 ``DOWNLOAD_DIR``，
+    规划层 ``plan_validator`` 用同一规则先拦一次；两层都拒绝越界。
+    """
     raw = str((step.params or {}).get("save_to") or "").strip()
-    if raw in KNOWN_VARIABLES and variables.get(raw):
-        return Path(str(variables[raw]))
-    if raw and raw not in KNOWN_VARIABLES:
-        return Path(raw)
-    if variables.get("DOWNLOAD_DIR"):
-        return Path(str(variables["DOWNLOAD_DIR"]))
-    raise ActionValidationError(
-        "download 动作没有可用的落盘目录",
-        "执行前必须提供 <DOWNLOAD_DIR>（本次运行独立目录）",
-    )
+    if raw and raw not in ALLOWED_SAVE_TO:
+        raise ActionValidationError(
+            f"download.save_to 不允许 {raw!r}：只允许省略或 DOWNLOAD_DIR",
+            "落盘目录必须是本次运行的 <DOWNLOAD_DIR>；不接受绝对路径、..、其他变量或子目录",
+        )
+    base = str(variables.get("DOWNLOAD_DIR") or "").strip()
+    if not base:
+        raise ActionValidationError(
+            "download 动作没有可用的落盘目录",
+            "执行前必须提供 <DOWNLOAD_DIR>（本次运行独立目录）",
+        )
+    return Path(base)
 
 
 # --------------------------------------------------------------------------- #

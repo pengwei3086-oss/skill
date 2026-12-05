@@ -1,0 +1,9 @@
+# Byte-exact fixtures: the browser selftest asserts downloaded bytes, so git must
+# never rewrite line endings here. Without this, a default Windows checkout
+# (core.autocrlf=true) turns LF fixtures into CRLF and breaks 89/89.
+training/tests/fixtures/** -text
+
+# Python and docs keep normal text handling.
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf

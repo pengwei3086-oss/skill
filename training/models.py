@@ -451,6 +451,18 @@ class OperationSequence:
             out.append("步骤号必须从 1 连续递增")
         for step in self.steps:
             out.extend(step.problems())
+            # F03：落盘目录只允许本次运行的 DOWNLOAD_DIR。放在契约层校验，
+            # 这样手写 JSON、replay 加载、入库前都会拒绝越界写法，而不只是执行时。
+            if step.action == "download":
+                save_to = (step.params or {}).get("save_to")
+                if save_to is not None and (
+                    not isinstance(save_to, str)
+                    or (save_to.strip() and save_to.strip() != "DOWNLOAD_DIR")
+                ):
+                    out.append(
+                        f"第 {step.step} 步 download.save_to 只允许 DOWNLOAD_DIR"
+                        f"（收到 {str(save_to)[:40]!r}）"
+                    )
 
         used = self.declared_variables()
         for name in used:

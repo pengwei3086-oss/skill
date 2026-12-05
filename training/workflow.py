@@ -277,6 +277,9 @@ def main(argv=None) -> int:
                            "--repeat", str(args.repeat), "--seed", str(args.seed), "--nav-timeout", "30",
                            "--link-timeout", "35", "--download-timeout", "60"]
                 stage = run_command("verify", command, directory, args.timeout)
+                if stage.get("exit_code") == 8:
+                    # T03/F07：未充分测试（无执行/无通过/阻塞）与失败分开表达
+                    stage["status"] = "incomplete"
                 summary["stages"].append(stage)
                 reports = list((directory / "verify").glob("*/report.json"))
                 if reports:
@@ -309,12 +312,19 @@ def main(argv=None) -> int:
                     summary["limitations"].append("Source file changed during run; check concurrent writers")
                     exit_code = 7
             summary["limitations"].append("Operation result is not a complete code acceptance/release approval")
-        if any(s["status"] != "passed" for s in summary["stages"]):
+        if any(s["status"] == "failed" for s in summary["stages"]):
             exit_code = 7
+        elif any(s["status"] == "incomplete" for s in summary["stages"]):
+            exit_code = 8
     except Exception as exc:
         summary["error"] = {"type": type(exc).__name__, "message": str(exc)}
         exit_code = 3
-    summary["status"] = "passed" if exit_code == 0 else "failed"
+    if exit_code == 0:
+        summary["status"] = "passed"
+    elif exit_code == 8:
+        summary["status"] = "incomplete"
+    else:
+        summary["status"] = "failed"
     summary["exit_code"] = exit_code
     summary["product_release_approved"] = bool(args.mode == "acceptance" and exit_code == 0 and not summary["limitations"])
     (directory / "workflow.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

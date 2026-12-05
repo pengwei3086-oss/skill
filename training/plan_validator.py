@@ -320,8 +320,15 @@ def _check_params(step: OperationStep, problems: list[str]) -> None:
                 pass
             else:
                 problems.append(f"第 {step.step} 步参数 {key} 类型错误（应为布尔或 true/false）")
-        if key == "save_to" and not isinstance(value, str):
-            problems.append(f"第 {step.step} 步参数 save_to 必须是字符串")
+        if key == "save_to":
+            if not isinstance(value, str):
+                problems.append(f"第 {step.step} 步参数 save_to 必须是字符串")
+            elif value.strip() and value.strip() != "DOWNLOAD_DIR":
+                # F03：规划层先拒绝越界写法，执行层再兜一次
+                problems.append(
+                    f"第 {step.step} 步 save_to 只允许 DOWNLOAD_DIR（收到 {value[:40]!r}）；"
+                    "不接受绝对路径、..、其他变量或子目录"
+                )
         if key in ("sources", "exclude_patterns"):
             if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
                 problems.append(f"第 {step.step} 步参数 {key} 必须是字符串数组")

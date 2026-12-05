@@ -171,12 +171,16 @@ Step3 及以后的浏览器、执行器、回放、批量、评估模块**只允
 | `check` | `selector` | 勾选；`params.desired=false` 表示取消勾选 |
 | `wait` | `timeout_ms` | 无条件等待，上限即 `timeout_ms` |
 | `extract_link` | `value` | 提取链接到变量；`value` 必须是变量名（如 `SHARE_URL`） |
-| `download` | `selector` 或 `value` | 触发下载；有 `selector` 时必须命中 `download_trigger` 语义控件；无 `selector` 时 **`value` 必须是变量占位符**（如 `<SHARE_URL>`），不接受 `http://...` 字面直链；`params.save_to` 指定落盘变量（默认 `DOWNLOAD_DIR`） |
+| `download` | `selector` 或 `value` | 触发下载；有 `selector` 时必须命中 `download_trigger` 语义控件；无 `selector` 时 **`value` 必须是变量占位符**（如 `<SHARE_URL>`），不接受 `http://...` 字面直链；`params.save_to` 只允许省略或 `DOWNLOAD_DIR`（本次运行的独立目录），绝对路径、`..`、其他变量和子目录都会被拒绝 |
 | `verify` | `expected` | 只做校验，不操作页面 |
 
 `params` 只接受下列键，其他键一律判为非法：
 `upload_file: multiple`、`check: desired`、`extract_link: sources / exclude_patterns`、
 `download: save_to`。其余动作用空对象。
+
+`save_to` 在**契约层**（`models.problems`）、**规划层**（`plan_validator`）和
+**执行层**（`executor._save_dir_for`）三处都会校验：任何越界写法直接判计划非法，
+不会等到下载时才失败。需要子目录时应在运行目录内由执行器创建，而不是让次序表指定路径。
 
 ---
 

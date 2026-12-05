@@ -42,8 +42,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)(llm_api_key|openai_api_key)\s*[=:]\s*\S+"), r"\1=***"),
 )
 
-#: 自由文本里的完整 URL；分享链接的路径/token 不应进日志
-_URL_IN_TEXT = re.compile(r"https?://[^\s\"'<>）)]+")
+#: 自由文本里的完整 URL；分享链接的路径/token 不应进日志。
+#: 大小写不敏感：``HTTPS://user:pass@host/...`` 同样是凭据泄漏。
+_URL_IN_TEXT = re.compile(r"(?i)\bhttps?://[^\s\"'<>）)]+")
 
 #: 分享链接常见路径前缀；只用于说明，不参与判断
 _SHARE_HINTS = ("/s/", "/d/", "/f/", "/file/", "/download/", "/share/")
@@ -62,7 +63,11 @@ def mask_text(text: str) -> str:
 
 
 def mask_url(url: str) -> str:
-    """保留 scheme + host，抹掉路径与查询串；用于日志和终端输出。"""
+    """保留 scheme + host，抹掉路径、查询串**和 URL 里的凭据**（F02）。
+
+    ``https://user:password@host/path`` 的 netloc 含 userinfo；直接回填 netloc
+    会把代理账号/密码写进日志。这里用 hostname + 经验证的 port 重建主机部分。
+    """
     if not url:
         return ""
     text = str(url).strip()
@@ -71,12 +76,18 @@ def mask_url(url: str) -> str:
         return "***"
     try:
         parts = urlsplit(text)
+        port = parts.port
     except ValueError:
         return "***"
-    if not parts.scheme or not parts.netloc:
+    host = parts.hostname or ""
+    if not parts.scheme or not host:
         return "***"
+    default_port = (parts.scheme.lower() == "http" and port == 80) or (
+        parts.scheme.lower() == "https" and port == 443
+    )
+    netloc = host if (port is None or default_port) else f"{host}:{port}"
     tail = "…（路径/参数已脱敏）" if (parts.path.strip("/") or parts.query) else ""
-    return f"{parts.scheme}://{parts.netloc}{tail}"
+    return f"{parts.scheme}://{netloc}{tail}"
 
 
 def is_share_url(url: str) -> bool:
