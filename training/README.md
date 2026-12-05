@@ -3,7 +3,11 @@
 本目录实现「上传测试文件 → 保存分享链接 → 下载测试文件 → 校验文件 → 保存操作次序表 →
 按次序表回放」的训练链路。
 
-**独立验收更新（2026-12-04）**：核心流程及原有 89 项自测通过，但补充验收发现验收器、日志脱敏、下载目录和版本约束等缺陷，整体暂未完整通过。详见 [验收报告](验收报告_2026-12-04.md)；统一验收和 skill 调用方式见 [WORKFLOW.md](WORKFLOW.md)。下文“已完成”描述现有实现进度，不替代独立验收结论。
+**验收状态（2026-12-05，T07 刷新）**：`python -m training.workflow --mode acceptance`
+默认跑 12 组自测 **131/131**（原 89 + T01–T05 正反例 42）、独立契约 **12/12**、工作流自测 **6/6**，
+三项分母都写进 `workflow.json` 的 `test_totals` 并与发布分母核对。T01–T05 修复了 F01–F11；
+**F12（并发与调用计数）、F13（全文件载入）仍为 open，未做真实多浏览器并发验证**。
+历史说明见 [验收报告](验收报告_2026-12-04.md)，统一验收和 skill 调用方式见 [WORKFLOW.md](WORKFLOW.md)。
 
 **当前进度：Step1（统一输入/入口/配置）、Step2（契约版本化、数据库迁移、重导出）、
 Step3（会话化浏览器、稳定定位、条件等待）、Step4（规则/LLM 规划与计划校验）、
@@ -27,7 +31,8 @@ Step9+（保存时间验证）尚未实现，本文件不会把未实现的能�
 - `verify_all.py`：**自动化回归测试**（读清单 + 库内次序表，逐条回放并验收）
 - `tests/check_browser.py`、`tests/check_planner.py`、`tests/check_executor.py`、
   `tests/check_downloader.py`、`tests/check_replay.py`、`tests/check_batch.py`、
-  `tests/check_stats.py`：Step3/4/5/6/7/8-1/8-2 自测
+  `tests/check_stats.py`：Step3/4/5/6/7/8-1/8-2 自测（89 项）
+- `tests/check_t01.py`–`check_t05.py`：修复项正反例（42 项），T07 起由 workflow 默认执行
 
 ---
 
@@ -572,6 +577,14 @@ python -m training.verify_all --offline \
 python -m training.verify_all --db training/output/_acceptance/live_full/training.db \
     --only hostize.com --nav-timeout 30 --link-timeout 45 --download-timeout 80
 #   实测: 8/8 通过；同一 seed 的 probe SHA-256 跨次一致
+
+# 27. 修复项正反例（T07 起已并入 workflow acceptance 默认门禁）
+python -m training.tests.check_t01   # 期望: 8/8 通过（F01/F04 验收前置与精确匹配）
+python -m training.tests.check_t02   # 期望: 8/8 通过（F02/F03 脱敏与下载目录约束）
+python -m training.tests.check_t03   # 期望: 5/5 通过（F05–F08 统计口径与只读流程）
+python -m training.tests.check_t04   # 期望: 14/14 通过（F09/F10 文件类型与版本契约）
+python -m training.tests.check_t05   # 期望: 7/7 通过（F11 统一规划器，模拟模型不联网）
+#   合计 42 项；与原有 89 项共同构成 acceptance 的 131 项分母
 ```
 
 `list` 模式不碰浏览器的验证方式（进程内检查模块）：

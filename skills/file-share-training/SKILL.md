@@ -25,23 +25,23 @@ description: 验收、测试和调用本项目 training 模块的临时文件分
 | `--only` | 逗号分隔精确 URL 或唯一域名；公网操作必填，歧义拒绝。路径、查询参数区分大小写 |
 | `--output-dir` | 汇总根目录，每次生成独立时间戳加随机 ID 子目录 |
 | `--repeat` / `--seed` | verify 重复次数和可复现测试文件种子，默认 1 / 7 |
-| `--suites` | acceptance 的原有测试组，默认全部；`none` 仍运行独立验收契约测试，仅供快速诊断 |
+| `--suites` | acceptance 的自测组，默认全部 12 组（`browser…stats` + `t01…t05`）；`none` 仍运行独立验收契约测试，仅供快速诊断 |
 | `--timeout` | 每个子命令超时秒数，默认 300 |
 
 ## 执行流程
 
 1. 根据用户意图选模式；“验收”默认 acceptance，“展示完整链路”用 local-demo。先读取 todo 的本轮范围，不以站点数量达标作为要求。
-2. 执行工作流，保留真实退出码和报告。acceptance 跑七组本地测试及 `check_acceptance` 独立契约测试；若提供 db，再做只读完整性、版本、当前 verified 双次序表检查。
+2. 执行工作流，保留真实退出码和报告。acceptance 跑 12 组本地自测（原 89 项 + T01–T05 共 42 项）、`check_acceptance` 独立契约（12 项）和 `check_workflow`（6 项），并把三项实际计数与发布分母核对；若提供 db，再做只读完整性、版本、当前 verified 双次序表检查。
 3. 公网操作依据用户已给的站点和测试授权使用 --only，未给范围时先完成不依赖范围的本地验收。默认使用本程序生成的无敏感测试文本，不能拿用户目录里的任意文件上传。
 4. verify/replay 先检查精确服务入口和已验证次序表，再在数据库快照运行；train/batch 在隔离状态目录训练，不自动覆盖历史数据库。批次默认串行且不自动反复重传。
 5. 读 `workflow.json`、各组日志及独立报告，汇总实现、测试、真实站点结果、问题严重性和建议。失败测试保留失败；不得重跑到通过后删除首次失败，或把部分测试通过说成整体通过。
 
 ## 判定与边界
 
-- 当前基线原有测试可通过，但独立契约测试已发现缺陷。具体见项目 `training/验收报告_2026-12-04.md`。首次调用先检查这些问题是否已修复，不能因 skill 已安装而宣称产品已完整通过验收。
-- 原 `verify_all` 对 generated/stale 的 truthiness 判定有问题；不能只看 ready 或退出码。新入口增加只读审计和准确前置校验，产品缺陷仍需按独立测试修复。
+- 2026-12-04 的独立契约发现 13 项问题（见项目 `training/验收报告_2026-12-04.md`）；T01–T05 已修复 F01–F11，F12/F13 仍 open。首次调用仍要先读 `docs/issues.json` 与最新修复记录，不能因 skill 已安装就宣称产品完整通过验收。
+- `verify_all` 的 generated/stale 误判已在 T01 修复（`executable` 显式标志），仍不能只看 ready 或退出码：报告里的 `skipped`/`incomplete` 与失败是不同状态。
 - 正常传输成功必须有本次新分享链接、下载字节及 SHA-256 一致和 runs/证据记录。local-demo 成功仅证明本地集成，不能证明公网通用性。
-- 当前 full/upload/download 默认规则规划；有 key 不代表完整流程会用 LLM。需要模型时先按项目文档单独 plan，再执行导出表；不声称 full 支持 --plan。
+- T05 起 full/upload/download/重训共用 `analyzer.Planner`：有 key 才调用模型，无 key 或预算用尽降级到规则并记录 `planning.source`/`llm_error`；`full` 接受已校验的 `--plan`；**replay 永远不调用模型**。真实模型 smoke 仍需用户给出端点与预算。
 - 原始 JSON、SQLite 和截图可能含完整分享 token；只交付汇总、必要证据，不自动上传 output。GitHub 发布前先取得用户给出的仓库网址，再检查待发布清单；此 skill 不授予额外对外上传权限。
 - Step9+ 保存时间、地理信息和 URL 安全评估尚不属于当前已实现能力。
 

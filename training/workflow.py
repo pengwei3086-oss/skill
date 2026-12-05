@@ -11,6 +11,7 @@ import hashlib
 import importlib.metadata
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -20,7 +21,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
-SUITES = ("browser", "planner", "executor", "downloader", "replay", "batch", "stats")
+# T07：原七组自测（89 项）+ T01–T05 正反例（42 项）全部进默认门禁。
+SUITES = ("browser", "planner", "executor", "downloader", "replay", "batch", "stats",
+          "t01", "t02", "t03", "t04", "t05")
+#: 对外发布分母。增删测试时同步更新这里的数字和 README；不匹配只报“分母不一致”，
+#: 不会把失败改写成通过。
+EXPECTED_TOTALS = {"tests": 131, "contracts": 12, "workflow_tests": 6}
+
+_RAN_RE = re.compile(r"Ran (\d+) tests? in ")
+_RESULT_RE = re.compile(r"结果\]?\s*[:：]?\s*(\d+)/(\d+)\s*通过")
+
+
+def test_counts(content: str) -> dict:
+    """从 check_*.py 的结果行（``[结果] X/Y 通过`` 或 ``结果: X/Y 通过``）取计数。
+
+    旧套件没有结果行时退回统计 ``[PASS]`` 行数；unittest 用 ``Ran N tests``。
+    """
+    passed, total = 0, 0
+    match = _RESULT_RE.search(content)
+    if match:
+        passed, total = int(match.group(1)), int(match.group(2))
+    elif "[PASS]" in content:
+        total = content.count("[PASS]")
+        passed = total - content.count("[FAIL]")
+    else:
+        match = _RAN_RE.search(content)
+        if match:
+            total = int(match.group(1))
+            passed = total if re.search(r"^OK$", content, re.MULTILINE) else 0
+    return {"passed": passed, "total": total}
 
 
 def fingerprint(path: Path) -> str:
@@ -130,10 +159,13 @@ def run_command(name: str, command: list[str], directory: Path, timeout: float) 
             log.write(f"{type(exc).__name__}: {exc}\n")
             code = 3
     content = log_path.read_text(encoding="utf-8", errors="replace")
+    counts = test_counts(content)
     return {"name": name, "command": command, "exit_code": code,
             "status": "passed" if code == 0 else "failed", "seconds": round(time.monotonic() - started, 2),
             "log": str(log_path), "pass_lines": content.count("[PASS]"),
-            "failure_lines": content.count("[FAIL]"), "tail": content.splitlines()[-5:]}
+            "failure_lines": content.count("[FAIL]"),
+            "tests_passed": counts["passed"], "tests_total": counts["total"],
+            "tail": content.splitlines()[-5:]}
 
 
 def local_demo(directory: Path) -> dict:
@@ -252,6 +284,28 @@ def main(argv=None) -> int:
                                           "issues": audit["issues"], "ready_services": len(audit["ready_services"])})
             if len(suites) != len(SUITES) or set(suites) != set(SUITES):
                 summary["limitations"].append("Partial selftest selection; this is not a complete acceptance run")
+            # 先记录真实计数，再核对发布分母；不一致只降级为“未批准发布”，不改写阶段结论。
+            actual = {"tests": 0, "contracts": 0, "workflow_tests": 0}
+            for stage in summary["stages"]:
+                name = stage["name"]
+                if name == "contracts":
+                    actual["contracts"] = stage.get("tests_total", 0)
+                elif name == "workflow-tests":
+                    actual["workflow_tests"] = stage.get("tests_total", 0)
+                elif name.startswith("check_"):
+                    actual["tests"] += stage.get("tests_total", 0)
+            summary["test_totals"] = {
+                key: {"actual": actual[key], "expected": EXPECTED_TOTALS[key],
+                      "match": actual[key] == EXPECTED_TOTALS[key]}
+                for key in EXPECTED_TOTALS
+            }
+            if set(suites) == set(SUITES):
+                mismatch = [f"{k} {v['actual']}/{v['expected']}"
+                            for k, v in summary["test_totals"].items() if not v["match"]]
+                if mismatch:
+                    summary["limitations"].append(
+                        "Test denominator mismatch (actual/expected): " + ", ".join(mismatch)
+                        + "; update EXPECTED_TOTALS and the docs together")
         elif args.mode == "local-demo":
             with (directory / "local-demo.log").open("w", encoding="utf-8") as log, contextlib.redirect_stdout(log):
                 summary["stages"].append(local_demo(directory))
@@ -332,6 +386,10 @@ def main(argv=None) -> int:
              f"Product release approved: {summary['product_release_approved']}", "", "| Stage | Status | Evidence |", "| --- | --- | --- |"]
     for stage in summary["stages"]:
         lines.append(f"| {stage['name']} | {stage['status']} | {stage.get('log') or stage.get('report') or 'workflow.json'} |")
+    if summary.get("test_totals"):
+        lines += ["", "| Denominator | Actual | Expected |", "| --- | --- | --- |"]
+        for key, value in summary["test_totals"].items():
+            lines.append(f"| {key} | {value['actual']} | {value['expected']} |")
     lines += ["", "Limitations:"] + [f"- {x}" for x in summary["limitations"]]
     if summary.get("error"):
         lines += ["", "Error: " + summary["error"]["message"]]
