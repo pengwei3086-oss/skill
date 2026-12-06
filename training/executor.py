@@ -16,6 +16,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -55,6 +57,55 @@ TEST_FILE_PREFIX = "trainprobe"
 
 #: 测试文件上限：小体积，避免给站点造成负担
 MAX_TEST_FILE_BYTES = 256 * 1024
+
+#: HTML 探测只读头部这么多字节，不做整文件解析（F13）
+HTML_PROBE_BYTES = 512
+
+#: 直链下载的默认字节上限（64MB）；环境变量可覆盖，0 表示不限
+DEFAULT_MAX_DIRECT_DOWNLOAD_BYTES = 64 * 1024 * 1024
+DOWNLOAD_LIMIT_ENV = "TRAIN_MAX_DOWNLOAD_BYTES"
+
+
+def _read_byte_limit(name: str, default: int) -> int:
+    """读取字节上限环境变量，非法值不拖垮 import（F13 边界）。
+
+    - 未设置 / 空串 / 非法 / 负数 → ``default``；非法与负数向 stderr 告警一次；
+    - ``"0"`` → 0，表示不限；
+    - 正整数 → 原值。
+
+    旧实现 ``int(os.environ.get(...) or 0)`` 会在 ``TRAIN_MAX_DOWNLOAD_BYTES=abc`` 时
+    让 import 直接抛 ``ValueError``，而空串会被当成 0 静默关闭上限。
+    """
+    fallback = max(0, int(default))
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return fallback
+    text = str(raw).strip()
+    try:
+        value = int(text)
+    except (TypeError, ValueError):
+        print(
+            f"[警告] {name}={text!r} 不是整数，回落到默认上限 {fallback} 字节",
+            file=sys.stderr,
+        )
+        return fallback
+    if value < 0:
+        print(
+            f"[警告] {name}={text!r} 为负数，回落到默认上限 {fallback} 字节",
+            file=sys.stderr,
+        )
+        return fallback
+    return value
+
+
+#: 直链下载的字节上限与落盘分块；0=不限（显式设置时）
+MAX_DIRECT_DOWNLOAD_BYTES = _read_byte_limit(
+    DOWNLOAD_LIMIT_ENV, DEFAULT_MAX_DIRECT_DOWNLOAD_BYTES
+)
+DOWNLOAD_CHUNK_BYTES = 256 * 1024
+
+#: 写入前要求的最小剩余空间（在文件大小之外预留）
+DISK_SPACE_MARGIN_BYTES = 16 * 1024 * 1024
 
 #: 上传后等待分享链接出现的默认时长（毫秒）
 DEFAULT_LINK_WAIT_MS = 30_000
@@ -841,9 +892,10 @@ class FileExpectation:
 
 
 def _looks_like_html(path: Path) -> bool:
-    """HTML 错误页不能当下载成功：读头部判断，不做整文件解析。"""
+    """HTML 错误页不能当下载成功：只读头部 512 字节，绝不整文件载入（F13）。"""
     try:
-        head = path.read_bytes()[:512].lstrip().lower()
+        with path.open("rb") as fh:
+            head = fh.read(HTML_PROBE_BYTES).lstrip().lower()
     except Exception:
         return False
     return (
@@ -934,6 +986,131 @@ def _download_filename(headers: dict, url: str) -> str:
     return name or "download.bin"
 
 
+def _declared_length(headers: dict) -> int:
+    raw = headers.get("content-length") or headers.get("Content-Length") or ""
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _ensure_download_room(directory: Path, declared: int) -> int:
+    """大小上限与磁盘余量预检（F13）；返回可用字节数（取不到时 0）。"""
+    if MAX_DIRECT_DOWNLOAD_BYTES and declared > MAX_DIRECT_DOWNLOAD_BYTES:
+        raise InvalidDownloadError(
+            f"文件过大：服务器声明 {declared} 字节，超过上限 {MAX_DIRECT_DOWNLOAD_BYTES} 字节",
+            "提高 TRAIN_MAX_DOWNLOAD_BYTES 或改用小探针；当前只按小文件实测",
+        )
+    try:
+        free = shutil.disk_usage(directory).free
+    except OSError:
+        return 0
+    need = declared + DISK_SPACE_MARGIN_BYTES
+    if free < need:
+        raise DownloadError(
+            f"磁盘空间不足：需要约 {need} 字节（含 {DISK_SPACE_MARGIN_BYTES} 预留），"
+            f"可用 {free} 字节",
+            "清理下载目录所在磁盘，或换一个 --output-dir",
+        )
+    return free
+
+
+def _write_chunks(chunks, target: Path, free: int) -> dict:
+    """分块写临时文件：边写边算哈希、边校验上限与磁盘余量（F13）。
+
+    不把整包内容再落一次内存，也不使用 ``write_bytes``；写入中途失败会删掉
+    临时文件，调用方拿到的是 ``DownloadError``/``InvalidDownloadError``。
+    """
+    digest = hashlib.sha256()
+    head = b""
+    written = 0
+    tmp = target.with_name(target.name + ".part")
+    try:
+        with tmp.open("wb") as fh:
+            for chunk in chunks:
+                if not chunk:
+                    continue
+                written += len(chunk)
+                if MAX_DIRECT_DOWNLOAD_BYTES and written > MAX_DIRECT_DOWNLOAD_BYTES:
+                    raise InvalidDownloadError(
+                        f"文件超过大小上限：已写 {written} 字节，上限 {MAX_DIRECT_DOWNLOAD_BYTES} 字节",
+                        "提高 TRAIN_MAX_DOWNLOAD_BYTES；当前只按小文件实测",
+                    )
+                if free and written > max(0, free - DISK_SPACE_MARGIN_BYTES):
+                    raise DownloadError(
+                        f"磁盘空间不足：写入 {written} 字节后触及预留空间",
+                        "清理下载目录所在磁盘，或换一个 --output-dir",
+                    )
+                if len(head) < HTML_PROBE_BYTES:
+                    head += chunk[: HTML_PROBE_BYTES - len(head)]
+                digest.update(chunk)
+                fh.write(chunk)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return {"tmp": tmp, "size": written, "sha256": digest.hexdigest(), "head": head}
+
+
+def _chunks_from_bytes(body: bytes, size: int = DOWNLOAD_CHUNK_BYTES):
+    for offset in range(0, len(body), max(1, size)):
+        yield body[offset : offset + size]
+
+
+def _stream_chunks(session, url: str, timeout_ms: int):
+    """带会话 Cookie 的受限流式 GET；返回 ``(chunks, headers, closer)``。
+
+    只有真实浏览器会话（``context`` 提供 ``cookies``）才会走这里；测试里的
+    假 response 没有该能力，退回 ``response.body()`` 的分块版本，断言不受影响。
+    """
+    import urllib.error
+    import urllib.request
+
+    headers: dict[str, str] = {"Accept": "*/*"}
+    context = getattr(session, "context", None)
+    try:
+        cookies = context.cookies([url]) if context is not None else []
+    except Exception:  # noqa: BLE001 - 取 Cookie 失败不阻断直链下载
+        cookies = []
+    if cookies:
+        headers["Cookie"] = "; ".join(f"{c['name']}={c['value']}" for c in cookies)
+    try:
+        page = getattr(session, "page", None)
+        if page is not None and not page.is_closed():
+            headers["User-Agent"] = page.evaluate("navigator.userAgent")
+            if page.url:
+                headers["Referer"] = page.url
+    except Exception:  # noqa: BLE001 - UA/Referer 只是加分项
+        pass
+
+    handlers = []
+    proxy = str(CONFIG.get("proxy") or "")
+    if proxy:
+        handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    opener = urllib.request.build_opener(*handlers)
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        response = opener.open(request, timeout=max(1.0, timeout_ms / 1000.0))
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code or 0)
+        if status in (404, 410):
+            raise LinkConsumedError(
+                f"链接不可用（HTTP {status}），可能已被消耗或过期"
+            ) from exc
+        raise DownloadError(f"直接请求文件返回 HTTP {status}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise DownloadError(
+            f"直接请求文件失败: {type(exc).__name__}: {exc}",
+            "检查链接是否需要浏览器会话或已过期",
+        ) from exc
+
+    response_headers = {k.lower(): v for k, v in (response.headers or {}).items()}
+    return (
+        iter(lambda: response.read(DOWNLOAD_CHUNK_BYTES), b""),
+        response_headers,
+        response.close,
+    )
+
+
 def download_direct(
     session,
     url: str,
@@ -943,51 +1120,81 @@ def download_direct(
 ) -> str:
     """直接 GET 文件地址并落盘（用于「链接本身就是文件响应」的站点）。
 
-    使用上下文自带的 request，因此仍带该上下文的 Cookie；
-    4xx/5xx、空响应一律报错，不写文件。
+    4xx/5xx、空响应一律报错，不写最终文件；大小上限与磁盘余量在**读之前**
+    按 Content-Length 预检，写入时再按实际字节复检（F13）。
 
-    text/html 默认视为落地页并拒绝（真正的下载通常带 attachment）。
-    例外：调用方给出受信原文件哈希且响应体哈希**精确匹配**时，说明原始产物
-    本身就是 HTML，允许落盘；后续 verify 步骤仍会按同一哈希复核（F09）。
+    ``text/html`` 默认视为落地页并拒绝；调用方给出受信原文件哈希且响应体
+    哈希**精确匹配**时，说明原始产物本身就是 HTML，允许落盘（F09）。
+
+    真实浏览器会话会走带 Cookie 的分块流式读取；测试用的假 response 退回
+    按块切分 ``body()`` 的同一套落盘逻辑。
     """
     directory = Path(save_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    try:
-        response = session.context.request.get(url, timeout=timeout_ms)
-    except Exception as exc:  # noqa: BLE001
-        raise DownloadError(
-            f"直接请求文件失败: {type(exc).__name__}: {exc}",
-            "检查链接是否需要浏览器会话或已过期",
-        ) from exc
 
-    status = int(getattr(response, "status", 0) or 0)
-    if status in (404, 410):
-        raise LinkConsumedError(f"链接不可用（HTTP {status}），可能已被消耗或过期")
-    if status >= 400:
-        raise DownloadError(f"直接请求文件返回 HTTP {status}")
-    if status == 0:
-        raise DownloadError("直接请求没有拿到 HTTP 状态")
-
-    headers = dict(getattr(response, "headers", {}) or {})
-    ctype = (headers.get("content-type") or headers.get("Content-Type") or "").lower()
-    disposition = headers.get("content-disposition") or headers.get("Content-Disposition") or ""
-    body = response.body()
-    if not body:
-        raise InvalidDownloadError("响应体为空，不是文件")
-    if "text/html" in ctype and "attachment" not in disposition.lower():
-        trusted = bool(expected_sha256) and (
-            hashlib.sha256(body).hexdigest().lower() == expected_sha256.lower()
-        )
-        if not trusted:
-            raise InvalidDownloadError(
-                "服务器返回 HTML 页面而不是文件",
-                "该链接可能是需要点击的落地页，应使用 download 动作点击而不是直接请求",
-            )
+    streamed = False
+    closer = None
+    context = getattr(session, "context", None)
+    if context is not None and hasattr(context, "cookies"):
+        chunks, headers, closer = _stream_chunks(session, url, timeout_ms)
+        streamed = True
+        try:
+            declared = _declared_length(headers)
+            free = _ensure_download_room(directory, declared)
+        except BaseException:
+            closer()
+            raise
+    else:
+        try:
+            response = session.context.request.get(url, timeout=timeout_ms)
+        except Exception as exc:  # noqa: BLE001
+            raise DownloadError(
+                f"直接请求文件失败: {type(exc).__name__}: {exc}",
+                "检查链接是否需要浏览器会话或已过期",
+            ) from exc
+        status = int(getattr(response, "status", 0) or 0)
+        if status in (404, 410):
+            raise LinkConsumedError(f"链接不可用（HTTP {status}），可能已被消耗或过期")
+        if status >= 400:
+            raise DownloadError(f"直接请求文件返回 HTTP {status}")
+        if status == 0:
+            raise DownloadError("直接请求没有拿到 HTTP 状态")
+        headers = {
+            str(k).lower(): v for k, v in dict(getattr(response, "headers", {}) or {}).items()
+        }
+        body = response.body()
+        if not body:
+            raise InvalidDownloadError("响应体为空，不是文件")
+        free = _ensure_download_room(directory, len(body))
+        chunks = _chunks_from_bytes(body)
 
     from training.browser import _unique_download_path
 
+    ctype = str(headers.get("content-type") or "").lower()
+    disposition = str(headers.get("content-disposition") or "")
     target = _unique_download_path(directory, _download_filename(headers, url))
-    target.write_bytes(body)
+    try:
+        written = _write_chunks(chunks, target, free)
+    finally:
+        if closer is not None:
+            closer()
+
+    if written["size"] == 0:
+        Path(written["tmp"]).unlink(missing_ok=True)
+        raise InvalidDownloadError("响应体为空，不是文件")
+    if "text/html" in ctype and "attachment" not in disposition.lower():
+        trusted = bool(expected_sha256) and (
+            written["sha256"].lower() == expected_sha256.lower()
+        )
+        if not trusted:
+            Path(written["tmp"]).unlink(missing_ok=True)
+            raise InvalidDownloadError(
+                "服务器返回 HTML 页面而不是文件",
+                "该链接可能是需要点击的落地页，应使用 download 动作点击而不是直接请求"
+                + ("（流式下载已拒绝，未落盘）" if streamed else ""),
+            )
+
+    Path(written["tmp"]).replace(target)
     return str(target)
 
 
@@ -1628,24 +1835,21 @@ def train_upload(
 
         # ---- 规划（未给定次序表时）----
         if seq is None:
-            from training.analyzer import Planner, llm_stats
+            from training.analyzer import Planner, llm_task_counts
 
             active = planner if planner is not None else Planner.from_config()
-            before_stats = llm_stats()
-            plan_outcome = active.plan_upload(
-                site_url=entry, domain=domain, snapshot=snapshot, session=session,
-            )
-            after_stats = llm_stats()
+            with llm_task_counts() as counts:
+                plan_outcome = active.plan_upload(
+                    site_url=entry, domain=domain, snapshot=snapshot, session=session,
+                )
             result["planning"] = {
                 "source": plan_outcome.source,
                 "model_enabled": bool(active.model_enabled),
                 "llm_rounds": plan_outcome.llm_rounds,
                 "llm_error": plan_outcome.llm_error,
                 "rule_error": plan_outcome.rule_error,
-                "llm_calls": max(0, after_stats["calls"] - before_stats["calls"]),
-                "budget_rejected": max(
-                    0, after_stats["budget_rejected"] - before_stats["budget_rejected"]
-                ),
+                "llm_calls": counts.calls,
+                "budget_rejected": counts.budget_rejected,
                 "candidates": plan_outcome.candidates,
             }
             seq = plan_outcome.seq
@@ -2133,24 +2337,21 @@ def _train_download(
         _screenshot(session, evidence_dir / "01-share-page.png")
         _write_json(evidence_dir / "download-policy.json", link_policy)
 
-        from training.analyzer import Planner, llm_stats
+        from training.analyzer import Planner, llm_task_counts
 
         active = planner if planner is not None else Planner.from_config()
-        before_stats = llm_stats()
-        outcome = active.plan_download(
-            site_url=entry, domain=domain, snapshot=snapshot, share_url=share,
-        )
-        after_stats = llm_stats()
+        with llm_task_counts() as counts:
+            outcome = active.plan_download(
+                site_url=entry, domain=domain, snapshot=snapshot, share_url=share,
+            )
         result["planning"] = {
             "source": outcome.source,
             "model_enabled": bool(active.model_enabled),
             "llm_rounds": outcome.llm_rounds,
             "llm_error": outcome.llm_error,
             "rule_error": outcome.rule_error,
-            "llm_calls": max(0, after_stats["calls"] - before_stats["calls"]),
-            "budget_rejected": max(
-                0, after_stats["budget_rejected"] - before_stats["budget_rejected"]
-            ),
+            "llm_calls": counts.calls,
+            "budget_rejected": counts.budget_rejected,
             "candidates": outcome.candidates,
         }
         seq = outcome.seq

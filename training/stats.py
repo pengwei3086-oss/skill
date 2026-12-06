@@ -289,9 +289,11 @@ def summarize_batch(
     # ---- 模型与成本 ------------------------------------------------------ #
     llm_calls = sum(f["llm_calls"] for f in flags.values())
     budget = options.get("llm_budget") or {}
+    accounting = options.get("llm_accounting") or {}
     model = {
         "calls": llm_calls,
-        "calls_source": "batch_items.detail.llm_calls 之和（并发时按站点 delta 记录）",
+        "calls_source": "batch_items.detail.llm_calls 之和（每站任务局部计数，重试按站累计；T06）",
+        "accounting": accounting or None,
         "budget": budget or {"max_calls": options.get("llm_max_calls") or None},
         "cost": "unknown",
         "cost_note": "没有账单接口，不按 token 估算成实际金额；需要时用模型供应商账单核对",
@@ -395,6 +397,15 @@ def render_markdown(stats: dict) -> str:
         f"- 单项耗时合计/均值：{timing.get('item_seconds_total')} s / {timing.get('item_seconds_avg')} s",
         f"- 模型调用：{model.get('calls')} 次（{model.get('calls_source')}）",
         f"- 预算：{model.get('budget')}",
+    ]
+    accounting = model.get("accounting") or {}
+    if accounting:
+        lines.append(
+            f"- 调用对账：全局增量 {accounting.get('global_calls_delta')} / "
+            f"站点之和 {accounting.get('task_calls_sum')} → "
+            f"{'一致' if accounting.get('calls_match') else '不一致'}"
+        )
+    lines += [
         f"- 成本：{model.get('cost')}（{model.get('cost_note')}）",
         "",
         "## 追溯",

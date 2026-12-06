@@ -813,8 +813,14 @@ check = verify_file(FileExpectation(sha256="…", size_bytes=2048), downloaded_p
 4. 执行：`download` 动作支持两种形态——
    - 有 `selector`：点击控件并在**点击前**已注册的下载监听上等 `download` 事件，
      文件落到 `<DOWNLOAD_DIR>`（同名自动加序号，不覆盖）；
-   - 只有 `value`（文件 URL）：用当前上下文的 request 直接 GET。`text/html` 默认拒绝；
-     仅当响应体 SHA-256 与受信原文件（`<ORIGINAL_SHA256>`）精确匹配时允许落盘（原文件本身就是 HTML）。
+   - 只有 `value`（文件 URL）：带会话 Cookie 的分块流式 GET（F13）。读取前按
+     `Content-Length` 校验 `MAX_DIRECT_DOWNLOAD_BYTES`（默认 64MB，可用
+     `TRAIN_MAX_DOWNLOAD_BYTES` 覆盖；未设置、空串、非整数或负数一律回落到默认
+     64MB 并在 stderr 告警，只有显式 `"0"` 表示不限，正整数按原值）与磁盘剩余空间（文件大小 + 16MB 预留），
+     写入时再按实际字节复检；落盘使用 `.part` 临时文件 + 分块写 + 原子改名，
+     拒绝时删除临时文件，不留半截文件。`text/html` 默认拒绝；
+     仅当下载内容的 SHA-256 与受信原文件（`<ORIGINAL_SHA256>`）精确匹配时允许落盘
+     （原文件本身就是 HTML）。
 5. 校验：`verify_file(expectation, downloaded_path)` **先算哈希**，再谈内容类型：
    存在、非空、字节数与 SHA-256 一致即通过，任意格式（含 HTML）都按同一标准判定。
    HTML 仅作诊断标记；哈希不符的 HTML 错误页仍失败，原因里会注明是 HTML。
@@ -842,7 +848,9 @@ check = verify_file(FileExpectation(sha256="…", size_bytes=2048), downloaded_p
 `02-after-download.png`、`03-recheck.png`、`execution.json/md`、`file-verification.json`、
 `download-policy.json`、`download-result.json`；下载文件在 `runs/<id>/downloads/<domain>/`。
 
-**边界**：本站不做断点续传、不做大文件流式校验；只校验本次落盘文件的字节与哈希。
+**边界**：本站不做断点续传；只校验本次落盘文件的字节与哈希。
+直链下载已改为分块落盘与大小/空间上限（F13），但**默认上限 64MB、只按小探针实测**，
+不要把它当大文件传输工具；`PageSnapshot`/`_looks_like_html` 只读前 512 字节。
 P2P 链接在发送方离线后是否可下载，仍不在 Step6 的自动断言范围内。
 
 ---

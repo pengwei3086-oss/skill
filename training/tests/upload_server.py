@@ -274,6 +274,9 @@ document.getElementById('file').addEventListener('change', function () {
                     return self._send(b"<h1>410 Gone</h1>", 410)
                 record["one_time"] = True
                 record["consumed"] = True
+            if query.get("as") == "html":
+                # 站点把 HTML 当文件托管：内容类型 text/html、无 attachment（F09/F13 交互）
+                return self._send(record["data"], 200, "text/html; charset=utf-8")
             return self._send(
                 record["data"], 200, "application/octet-stream",
                 {"Content-Disposition": f'attachment; filename="{record["filename"]}"'},
@@ -298,6 +301,9 @@ document.getElementById('file').addEventListener('change', function () {
             data = record["data"]
             if query.get("tamper") == "1" and data:
                 data = bytes([data[0] ^ 0xFF]) + data[1:]
+            if query.get("as") == "html":
+                # 站点把 HTML 当文件托管：内容类型 text/html、无 attachment（F09/F13 交互）
+                return self._send(data, 200, "text/html; charset=utf-8")
             return self._send(
                 data, 200, "application/octet-stream",
                 {"Content-Disposition": f'attachment; filename="{record["filename"]}"'},

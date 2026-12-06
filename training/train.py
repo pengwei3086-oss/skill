@@ -560,6 +560,33 @@ def _load_keys(services: list[dict]) -> dict[str, dict]:
     return {s["url"]: s for s in services}
 
 
+def _llm_accounting(store, batch_id: str, before: dict, after: dict) -> dict:
+    """全局调用增量与各站点任务局部计数对账（F12）。
+
+    站点级数字来自 ``analyzer.llm_task_counts()``（每站独立 contextvars 计数器，
+    重试按站累计）；全局数字是进程计数在批次前后的差。两者应相等，不等就说明
+    有调用落在任务边界之外，或计数被并发串账 —— 这种情况在报告里如实标出。
+    """
+    items = store.batch_items(batch_id)
+    task_calls = sum(int((i.get("detail") or {}).get("llm_calls") or 0) for i in items)
+    task_errors = sum(int((i.get("detail") or {}).get("llm_errors") or 0) for i in items)
+    global_calls = max(0, int(after.get("calls", 0)) - int(before.get("calls", 0)))
+    global_failures = max(0, int(after.get("failures", 0)) - int(before.get("failures", 0)))
+    global_budget = max(
+        0, int(after.get("budget_rejected", 0)) - int(before.get("budget_rejected", 0))
+    )
+    return {
+        "global_calls_delta": global_calls,
+        "task_calls_sum": task_calls,
+        "calls_match": global_calls == task_calls,
+        "global_failures_delta": global_failures,
+        "global_budget_rejected_delta": global_budget,
+        "task_errors_sum": task_errors,
+        "errors_match": global_failures + global_budget == task_errors,
+        "note": "站点数字=任务局部计数（contextvars，重试按站累计）；全局=进程前后差",
+    }
+
+
 def _write_stats(store, batch_id: str, run_dir: Path, selection: dict | None = None) -> dict:
     """把统计写进批次目录，并把模型预算用量回填到批次记录。"""
     from training import budget
@@ -625,7 +652,7 @@ def run_batch_plan(args: argparse.Namespace) -> int:
         _finalize_batch(store, batch_id, summary_path, meta)
         return 0
 
-    from training.analyzer import llm_stats
+    from training.analyzer import llm_stats, llm_task_counts
     from training.browser import SessionManager
 
     service_map = _load_keys(services_from_batch(store, batch_id) or loaded.services)
@@ -635,19 +662,25 @@ def run_batch_plan(args: argparse.Namespace) -> int:
     def make_worker():
         """每个并发任务独立 SessionManager；结束一定关闭，避免遗留页面。"""
         manager = SessionManager()
+        # 同一项可能被重试；累计本项所有尝试的调用数，站点总数才对得上全局。
+        totals: dict[str, dict] = {}
 
         def worker(item: dict, attempt: int) -> dict:
             service = service_map.get(item["entry_url"]) or {
                 "url": item["entry_url"], "domain": item["domain"],
                 "source_row": item["source_row"] or 0,
             }
-            before = llm_stats()
-            r = train_one(
-                manager, service, plans_dir, store,
-                explore=args.explore, test_file=args.test_file or "",
-                plan_rounds=getattr(args, "plan_rounds", 2),
+            with llm_task_counts() as counts:
+                r = train_one(
+                    manager, service, plans_dir, store,
+                    explore=args.explore, test_file=args.test_file or "",
+                    plan_rounds=getattr(args, "plan_rounds", 2),
+                )
+            bucket = totals.setdefault(
+                item["entry_url"], {"llm_calls": 0, "llm_errors": 0}
             )
-            after = llm_stats()
+            bucket["llm_calls"] += counts.calls
+            bucket["llm_errors"] += counts.failures + counts.budget_rejected
             if r["status"] == "planned":
                 status = "planned"
             elif r["status"] == "no_upload_entry":
@@ -670,9 +703,8 @@ def run_batch_plan(args: argparse.Namespace) -> int:
                         "file_inputs": (r.get("observation") or {}).get("file_inputs", 0),
                         "frames": (r.get("observation") or {}).get("frames", []),
                     },
-                    "llm_calls": max(0, after["calls"] - before["calls"]),
-                    "llm_errors": max(0, after["failures"] - before["failures"])
-                    + max(0, after["budget_rejected"] - before["budget_rejected"]),
+                    "llm_calls": bucket["llm_calls"],
+                    "llm_errors": bucket["llm_errors"],
                     "elapsed": r.get("elapsed", 0.0),
                 },
             }
@@ -683,6 +715,7 @@ def run_batch_plan(args: argparse.Namespace) -> int:
           f"并发 {args.concurrency}")
     runlog.emit("batch", "start", f"开始批次 {batch_id}",
                 run_id=batch_id, stage="mode=plan")
+    llm_before = llm_stats()
     result = execute_batch(
         store=store, batch_id=batch_id, items=items, worker_factory=make_worker,
         checkpoint_path=checkpoint_path,
@@ -690,9 +723,12 @@ def run_batch_plan(args: argparse.Namespace) -> int:
         retry_delay=args.retry_delay, interval=args.delay, force=args.force,
         concurrency=args.concurrency, logger=runlog.active(),
     )
+    accounting = _llm_accounting(store, batch_id, llm_before, llm_stats())
+    store.update_batch_options(batch_id, llm_accounting=accounting)
 
     summary = checkpoint_payload(store, batch_id)
     summary["selection"] = meta
+    summary["llm_accounting"] = accounting
     summary["summary_path"] = str(summary_path)
     summary["checkpoint_path"] = str(checkpoint_path)
     _write_json(summary_path, summary)
@@ -701,6 +737,9 @@ def run_batch_plan(args: argparse.Namespace) -> int:
     for index, item in enumerate(final_items, start=1):
         _print_batch_line(index, len(final_items), item)
     print(f"[批次] 状态={result['status']}；计数={result['counts']}")
+    print(f"[对账] 全局调用增量={accounting['global_calls_delta']}；"
+          f"站点计数之和={accounting['task_calls_sum']}；"
+          f"{'一致' if accounting['calls_match'] else '不一致（见 batch_stats）'}")
     print(f"[批次] 检查点: {checkpoint_path}")
     _write_stats(store, batch_id, run_dir, meta)
     runlog.emit("batch", result["status"], f"批次结束，计数={result['counts']}",
@@ -767,7 +806,7 @@ def run_batch_full(args: argparse.Namespace) -> int:
         _finalize_batch(store, batch_id, summary_path, meta)
         return 0
 
-    from training.analyzer import Planner, llm_stats
+    from training.analyzer import Planner, llm_stats, llm_task_counts
     from training.browser import SessionManager
 
     planner = Planner.from_config(plan_rounds=getattr(args, "plan_rounds", 2))
@@ -914,17 +953,19 @@ def run_batch_full(args: argparse.Namespace) -> int:
     def make_worker():
         """每站独立浏览器会话；并发时各任务互不共享页面。"""
         manager = SessionManager()
+        totals: dict[str, dict] = {}
 
         def worker(item: dict, attempt: int) -> dict:
-            before = llm_stats()
-            result = work(item, attempt, manager)
-            after = llm_stats()
-            detail = dict(result.get("detail") or {})
-            detail["llm_calls"] = max(0, after["calls"] - before["calls"])
-            detail["llm_errors"] = (
-                max(0, after["failures"] - before["failures"])
-                + max(0, after["budget_rejected"] - before["budget_rejected"])
+            with llm_task_counts() as counts:
+                result = work(item, attempt, manager)
+            bucket = totals.setdefault(
+                item["entry_url"], {"llm_calls": 0, "llm_errors": 0}
             )
+            bucket["llm_calls"] += counts.calls
+            bucket["llm_errors"] += counts.failures + counts.budget_rejected
+            detail = dict(result.get("detail") or {})
+            detail["llm_calls"] = bucket["llm_calls"]
+            detail["llm_errors"] = bucket["llm_errors"]
             result["detail"] = detail
             return result
 
@@ -934,6 +975,7 @@ def run_batch_full(args: argparse.Namespace) -> int:
           f"并发 {args.concurrency}")
     runlog.emit("batch", "start", f"开始批次 {batch_id}",
                 run_id=batch_id, stage="mode=full")
+    llm_before = llm_stats()
     result = execute_batch(
         store=store, batch_id=batch_id, items=items, worker_factory=make_worker,
         checkpoint_path=checkpoint_path,
@@ -941,9 +983,12 @@ def run_batch_full(args: argparse.Namespace) -> int:
         retry_delay=args.retry_delay, interval=args.delay, force=args.force,
         concurrency=args.concurrency, logger=runlog.active(),
     )
+    accounting = _llm_accounting(store, batch_id, llm_before, llm_stats())
+    store.update_batch_options(batch_id, llm_accounting=accounting)
 
     summary = checkpoint_payload(store, batch_id)
     summary["selection"] = meta
+    summary["llm_accounting"] = accounting
     summary["summary_path"] = str(summary_path)
     summary["checkpoint_path"] = str(checkpoint_path)
     _write_json(summary_path, summary)
@@ -952,6 +997,9 @@ def run_batch_full(args: argparse.Namespace) -> int:
     for index, item in enumerate(final_items, start=1):
         _print_batch_line(index, len(final_items), item)
     print(f"[批次] 状态={result['status']}；计数={result['counts']}")
+    print(f"[对账] 全局调用增量={accounting['global_calls_delta']}；"
+          f"站点计数之和={accounting['task_calls_sum']}；"
+          f"{'一致' if accounting['calls_match'] else '不一致（见 batch_stats）'}")
     print(f"[批次] 检查点: {checkpoint_path}")
     _write_stats(store, batch_id, run_dir, meta)
     runlog.emit("batch", result["status"], f"批次结束，计数={result['counts']}",

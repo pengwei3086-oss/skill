@@ -2,7 +2,7 @@
 
 统一入口是 `python -m training.workflow`，从项目根目录运行。所有模式生成独立结果目录及 `workflow.json`、`workflow.md`；验收失败以非零退出码返回，并保留每个阶段的日志。
 
-历史结论见 [验收报告](验收报告_2026-12-04.md)，逐项修复见 [FIXES_T01](../docs/FIXES_T01.md)…[FIXES_T05](../docs/FIXES_T05.md) 与 [FIXES_T07](../docs/FIXES_T07.md)。2026-12-05 完成 T01–T05 后，`acceptance` 默认跑 12 组自测（131 项）、独立契约 12 项、工作流自测 6 项，三项计数写入 `workflow.json` 的 `test_totals` 并与发布分母核对。**F12（并发与调用计数）、F13（整文件载入）仍为 open**，因此一次传输成功不等于并发或大文件能力已验证。
+历史结论见 [验收报告](验收报告_2026-12-04.md)，逐项修复见 [FIXES_T01](../docs/FIXES_T01.md)…[FIXES_T05](../docs/FIXES_T05.md)、[FIXES_T07](../docs/FIXES_T07.md) 与 [FIXES_T06](../docs/FIXES_T06.md)。T06 完成后，`acceptance` 默认跑 13 组自测（152 项）、独立契约 12 项、工作流自测 6 项，三项计数写入 `workflow.json` 的 `test_totals` 并与发布分母核对。F12/F13 已修，但大文件仍受 64MB 默认上限约束、只按小探针实测。
 
 ## 常用调用
 
@@ -11,7 +11,7 @@
 ```powershell
 $trainingPython = "<PYTHON_EXECUTABLE>"
 
-# 本地 12 组自测（原 89 项 + T01–T05 共 42 项）+ 独立验收契约 + 工作流测试 + 可选数据库只读检查
+# 本地 13 组自测（原 89 项 + T01–T06 共 55 项）+ 独立验收契约 + 工作流测试 + 可选数据库只读检查
 & $trainingPython -m training.workflow --mode acceptance --db training/output/_acceptance/live_full/training.db
 
 # 本地真实 HTTP 收文件、训练、独立程序回放及哈希校验，无公网站点副作用
@@ -27,7 +27,7 @@ $trainingPython = "<PYTHON_EXECUTABLE>"
 & $trainingPython -m training.workflow --mode replay --db training/output/_acceptance/live_full/training.db --only hostize.com
 ```
 
-`batch` 接受逗号分隔的 `--only`，串行处理、不额外重试；`--input` 可覆盖清单路径；`--output-dir` 可覆盖结果根目录；`--timeout` 是每个子命令的上限。验收默认完整自测（`--suites` 默认含 `browser…stats` 与 `t01…t05`），快速定位可用 `--suites none`，仍执行独立契约及工作流自测，并标注为裁剪验收。
+`batch` 接受逗号分隔的 `--only`，串行处理、不额外重试；`--input` 可覆盖清单路径；`--output-dir` 可覆盖结果根目录；`--timeout` 是每个子命令的上限。验收默认完整自测（`--suites` 默认含 `browser…stats` 与 `t01…t06`），快速定位可用 `--suites none`，仍执行独立契约及工作流自测，并标注为裁剪验收；裁剪运行返回 `incomplete`（exit 8），不会以 0 冒充通过。
 
 `verify/replay` 必须给数据库及精确目标，先核对受支持版本和真实 `verified` 双次序表。路径、查询参数不按域名合并，域名歧义直接拒绝。公网操作必须有用户给出的范围，默认上传自动生成的测试文本。这个工作流不自动重训失效版本，不将新库覆盖历史库。
 
@@ -39,7 +39,7 @@ $trainingPython = "<PYTHON_EXECUTABLE>"
 4. 汇总 `workflow.json`，在线回归同时读 `report.json`、`report.md` 和 `cases.csv`。分别报告代码验收、离线就绪、本次真实传输结果、失败/阻塞/跳过及未测试事项。
 5. 通过后才能按版本、哈希证据审查新次序表进入长期库的事宜，当前不自动合并数据库。验收不设置站点数量门槛。
 
-退出码 0 表示所选操作成功，7 表示测试或传输已执行但有失败，3 表示准备/输入/依赖错误；参数解析错误为 2。局部自测或传输成功时 `product_release_approved` 仍为 false。当前 acceptance 在 131/131、12/12、6/6 全部通过时返回 0；任一阶段失败或分母不一致都会使 `product_release_approved=false`。F12/F13 尚未修复，验收不覆盖并发与整文件载入，不能用验收通过推断这两项。
+退出码 0 表示所选操作成功，7 表示测试或传输已执行但有失败，3 表示准备/输入/依赖错误；参数解析错误为 2。局部自测或传输成功时 `product_release_approved` 仍为 false。当前 acceptance 在 152/152、12/12、6/6 全部通过时返回 0；裁剪套件或分母不一致返回 8（`incomplete`），阶段失败返回 7，两种情况都不会批准发布。
 
 ## Skill 调用
 

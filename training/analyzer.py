@@ -17,9 +17,11 @@ LLM 失败不会让整批任务崩：记录失败原因后降级到规则，两�
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
@@ -791,9 +793,77 @@ def llm_available() -> bool:
     return bool(CONFIG.get("llm_enabled"))
 
 
-#: 进程级模型调用计数；批量统计按 delta 记录到批次项，不伪造金额。
+#: 进程级模型调用计数（全量视角）；单站数字必须用 ``llm_task_counts()`` 取，
+#: 不能用这里的全局前后差 —— 并发时前后差会把别的站点的调用算进来（F12）。
 _LLM_STATS = {"calls": 0, "failures": 0, "budget_rejected": 0}
 _LLM_STATS_LOCK = threading.Lock()
+
+
+class TaskLLMCounts:
+    """一个任务（站点 / 一次规划）内的模型调用计数。
+
+    嵌套时子计数器在关闭时把增量汇入父计数器：``_count`` 只记最内层，
+    所以父级拿到的是所有子步骤之和，全局拿到的又是所有顶层任务之和，
+    三者不会重复计入。
+    """
+
+    __slots__ = ("calls", "failures", "budget_rejected", "parent", "_closed")
+
+    def __init__(self, parent: "TaskLLMCounts | None" = None) -> None:
+        self.calls = 0
+        self.failures = 0
+        self.budget_rejected = 0
+        self.parent = parent
+        self._closed = False
+
+    def add(self, key: str, n: int = 1) -> None:
+        if key in ("calls", "failures", "budget_rejected"):
+            setattr(self, key, getattr(self, key) + n)
+
+    def snapshot(self) -> dict:
+        return {
+            "calls": self.calls,
+            "failures": self.failures,
+            "budget_rejected": self.budget_rejected,
+        }
+
+    def close(self) -> dict:
+        """结束任务：把增量汇入父计数器（只汇一次）。"""
+        if not self._closed:
+            self._closed = True
+            if self.parent is not None:
+                self.parent.calls += self.calls
+                self.parent.failures += self.failures
+                self.parent.budget_rejected += self.budget_rejected
+        return self.snapshot()
+
+
+#: 当前任务的计数器；线程内由 ``set/reset`` 显式管理，不依赖线程继承。
+_TASK_COUNTS: contextvars.ContextVar[TaskLLMCounts | None] = contextvars.ContextVar(
+    "training_task_llm_counts", default=None
+)
+
+
+@contextmanager
+def llm_task_counts():
+    """在任务边界内统计模型调用：``with llm_task_counts() as counts: ...``。
+
+    嵌套调用（批量站点 → 上传规划 → 下载规划）各自得到准确的本段计数，
+    子段的增量在退出时汇入站点级计数器。
+    """
+    counter = TaskLLMCounts(parent=_TASK_COUNTS.get())
+    token = _TASK_COUNTS.set(counter)
+    try:
+        yield counter
+    finally:
+        _TASK_COUNTS.reset(token)
+        counter.close()
+
+
+def current_llm_counts() -> dict | None:
+    """当前任务计数器快照；不在任务内时返回 ``None``。"""
+    counter = _TASK_COUNTS.get()
+    return counter.snapshot() if counter is not None else None
 
 
 def llm_stats() -> dict:
@@ -810,6 +880,9 @@ def reset_llm_stats() -> None:
 def _count(key: str) -> None:
     with _LLM_STATS_LOCK:
         _LLM_STATS[key] = _LLM_STATS.get(key, 0) + 1
+    counter = _TASK_COUNTS.get()
+    if counter is not None:
+        counter.add(key)
 
 
 def make_llm_call():

@@ -92,15 +92,15 @@
     "priority": "P2",
     "finding": "并发 selftest 用模拟 worker，未覆盖真实多浏览器 + SQLite 同写；train 的单站 llm_calls 由全局调用数前后差计算，并行时可能互相计入",
     "recommendation": "用任务局部调用计数或 contextvars，增加并发实际浏览器本地流程与故障隔离测试，合计与全局总量对账；审查 hard kill、数据库锁及恢复情况",
-    "status": "open",
-    "next_task": "T06"
+    "status": "fixed",
+    "fixed_by": "T06 (2026-12-06)"
   },
   {
     "id": "F13",
     "priority": "P3",
     "finding": "`_looks_like_html` 虽只用前 512 字节，实际先 read_bytes 读全文件；直接下载 response.body 也整包载入",
     "recommendation": "头部读取用 open/read(512)，大文件采用受限流式读取；增加文件大小与可用空间限制，声明当前默认仅小探针实测",
-    "status": "open",
-    "next_task": "T06"
+    "status": "fixed",
+    "fixed_by": "T06 (2026-12-06)"
   }
 ]

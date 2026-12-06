@@ -3,10 +3,12 @@
 本目录实现「上传测试文件 → 保存分享链接 → 下载测试文件 → 校验文件 → 保存操作次序表 →
 按次序表回放」的训练链路。
 
-**验收状态（2026-12-05，T07 刷新）**：`python -m training.workflow --mode acceptance`
-默认跑 12 组自测 **131/131**（原 89 + T01–T05 正反例 42）、独立契约 **12/12**、工作流自测 **6/6**，
-三项分母都写进 `workflow.json` 的 `test_totals` 并与发布分母核对。T01–T05 修复了 F01–F11；
-**F12（并发与调用计数）、F13（全文件载入）仍为 open，未做真实多浏览器并发验证**。
+**验收状态（2026-12-06，T06 刷新）**：`python -m training.workflow --mode acceptance`
+默认跑 13 组自测 **152/152**（原 89 + T01–T05 正反例 42 + T06 并发/文件边界 21）、独立契约 **12/12**、工作流自测 **6/6**，
+三项分母都写进 `workflow.json` 的 `test_totals` 并与发布分母核对。T01–T05 修复了 F01–F11，
+**T06 修复了 F12/F13**：单站调用改为任务局部计数并与全局对账、真实双浏览器并发 + SQLite 同写、
+硬中断保留已完成项、HTML 只探测头部、直链下载按上限早拒并分块落盘（默认 64MB，仅小探针实测）。
+裁剪套件或分母不符返回 `incomplete`（exit 8），不再以 0 冒充通过。
 历史说明见 [验收报告](验收报告_2026-12-04.md)，统一验收和 skill 调用方式见 [WORKFLOW.md](WORKFLOW.md)。
 
 **当前进度：Step1（统一输入/入口/配置）、Step2（契约版本化、数据库迁移、重导出）、
@@ -33,6 +35,7 @@ Step9+（保存时间验证）尚未实现，本文件不会把未实现的能�
   `tests/check_downloader.py`、`tests/check_replay.py`、`tests/check_batch.py`、
   `tests/check_stats.py`：Step3/4/5/6/7/8-1/8-2 自测（89 项）
 - `tests/check_t01.py`–`check_t05.py`：修复项正反例（42 项），T07 起由 workflow 默认执行
+- `tests/check_t06.py`：并发/调用计数/文件边界正反例（21 项），T06 起由 workflow 默认执行
 
 ---
 
@@ -585,6 +588,10 @@ python -m training.tests.check_t03   # 期望: 5/5 通过（F05–F08 统计口�
 python -m training.tests.check_t04   # 期望: 14/14 通过（F09/F10 文件类型与版本契约）
 python -m training.tests.check_t05   # 期望: 7/7 通过（F11 统一规划器，模拟模型不联网）
 #   合计 42 项；与原有 89 项共同构成 acceptance 的 131 项分母
+
+# 28. T06 并发与文件边界（真实双浏览器 + SQLite 同写；不联网）
+python -m training.tests.check_t06
+#   期望: 21/21 通过；与上面 131 项合计 152 项分母
 ```
 
 `list` 模式不碰浏览器的验证方式（进程内检查模块）：

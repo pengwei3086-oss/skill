@@ -23,10 +23,10 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parents[1]
 # T07：原七组自测（89 项）+ T01–T05 正反例（42 项）全部进默认门禁。
 SUITES = ("browser", "planner", "executor", "downloader", "replay", "batch", "stats",
-          "t01", "t02", "t03", "t04", "t05")
+          "t01", "t02", "t03", "t04", "t05", "t06")
 #: 对外发布分母。增删测试时同步更新这里的数字和 README；不匹配只报“分母不一致”，
 #: 不会把失败改写成通过。
-EXPECTED_TOTALS = {"tests": 131, "contracts": 12, "workflow_tests": 6}
+EXPECTED_TOTALS = {"tests": 152, "contracts": 12, "workflow_tests": 6}
 
 _RAN_RE = re.compile(r"Ran (\d+) tests? in ")
 _RESULT_RE = re.compile(r"结果\]?\s*[:：]?\s*(\d+)/(\d+)\s*通过")
@@ -41,9 +41,10 @@ def test_counts(content: str) -> dict:
     match = _RESULT_RE.search(content)
     if match:
         passed, total = int(match.group(1)), int(match.group(2))
-    elif "[PASS]" in content:
-        total = content.count("[PASS]")
-        passed = total - content.count("[FAIL]")
+    elif "[PASS]" in content or "[FAIL]" in content:
+        # 没有结果行时，分母必须是 PASS+FAIL：只数 PASS 会在有失败时低估总数（T06 顺手项）。
+        passed = content.count("[PASS]")
+        total = passed + content.count("[FAIL]")
     else:
         match = _RAN_RE.search(content)
         if match:
@@ -366,9 +367,15 @@ def main(argv=None) -> int:
                     summary["limitations"].append("Source file changed during run; check concurrent writers")
                     exit_code = 7
             summary["limitations"].append("Operation result is not a complete code acceptance/release approval")
+        gate_incomplete = any(
+            x.startswith("Partial selftest selection")
+            or x.startswith("Test denominator mismatch")
+            for x in summary["limitations"]
+        )
         if any(s["status"] == "failed" for s in summary["stages"]):
             exit_code = 7
-        elif any(s["status"] == "incomplete" for s in summary["stages"]):
+        elif gate_incomplete or any(s["status"] == "incomplete" for s in summary["stages"]):
+            # 裁剪自测 / 分母不符与“未充分测试”同义：不能返回 0（T07 验收发现的口径缺口）。
             exit_code = 8
     except Exception as exc:
         summary["error"] = {"type": type(exc).__name__, "message": str(exc)}
