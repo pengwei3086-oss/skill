@@ -393,6 +393,39 @@ def case_interrupt_after_upload(tmp: Path, base: str) -> str:
     return "中断时已留存 uploaded+artifact；恢复复用，未新增文件"
 
 
+def case_full_batch_stats_dimensions(tmp: Path, base: str) -> str:
+    """full 批次也要能按语言/生成来源拆分（此前只有 plan 批次写这两项）。"""
+    from training.stats import summarize_batch
+
+    out = _fresh(tmp)
+    xlsx = _xlsx(tmp / "input.xlsx", [
+        ("auto.test", base + "/auto.html"),
+        ("click.test", base + "/click.html"),
+    ])
+    rc = main(["--mode", "full", "--batch", "--input", str(xlsx), "--output-dir", str(out),
+               "--limit", "2", "--delay", "0", "--retry", "0", "--concurrency", "2",
+               "--link-timeout", "8", "--download-timeout", "25", "--show", "0"])
+    assert rc == 0, rc
+    batch = store.latest_batch("full")
+    items = store.batch_items(batch["batch_id"])
+    assert len(items) == 2 and all(i["status"] == "downloaded" for i in items), items
+    for item in items:
+        detail = item["detail"]
+        assert detail.get("language"), detail
+        assert (detail.get("upload") or {}).get("source") in ("rule", "llm"), detail
+
+    stats = summarize_batch(store, batch["batch_id"])
+    assert "unknown" not in stats["by_language"], stats["by_language"]
+    assert "unknown" not in stats["by_generation_source"], stats["by_generation_source"]
+
+    summary = json.loads((_batch_dir(batch) / "batch_summary.json").read_text(encoding="utf-8"))
+    for row in summary["items"]:
+        assert row.get("upload_run_id"), row
+        assert row.get("download_run_id"), row
+    return (f"by_language={list(stats['by_language'])}，"
+            f"by_generation_source={list(stats['by_generation_source'])}；摘要含两个 run id")
+
+
 # --------------------------------------------------------------------------- #
 # 入口
 # --------------------------------------------------------------------------- #
@@ -409,6 +442,8 @@ def main_test() -> int:
               lambda: case_resume_reuse_and_reupload(tmp_root, base))
         check("上传后中断：恢复复用已上传 artifact",
               lambda: case_interrupt_after_upload(tmp_root, base))
+        check("full 批次统计：语言/来源非 unknown",
+              lambda: case_full_batch_stats_dimensions(tmp_root, base))
         check("未通过哈希的下载不计成功", lambda: case_invalid_download_not_counted(tmp_root))
 
     passed = sum(1 for _, ok, _ in RESULTS if ok)

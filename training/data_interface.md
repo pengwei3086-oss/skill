@@ -968,6 +968,8 @@ execute_batch(store=store, batch_id=batch_id, items=store.batch_items(batch_id),
   再执行下载；这样「上传完成、下载前中断」也能被恢复识别。
 - 每项更新后同步写 `batch_checkpoint.json`；结束写 `batch_summary.json`。
 - 批次目录由 `batches.run_dir` 固定，恢复不会把摘要拆到新目录。
+- 摘要/检查点的每个 `items[]` 都带 `upload_run_id` 与 `download_run_id`（与 DB 的
+  `batch_items` 同名字段）；追溯证据不必再经 `artifact_id → artifacts.run_id` 多跳。
 
 **恢复判定**
 
@@ -1008,9 +1010,12 @@ runlog.close()
 | 形态 | 处理 |
 | --- | --- |
 | `sk-...` | `sk-***` |
-| `Bearer xxx` | `Bearer ***` |
-| `api_key=/token=/cookie=/password=/authorization:` | 值替换为 `***` |
-| 自由文本里的 `http(s)://...` | 只保留 `scheme://host…（路径/参数已脱敏）` |
+| `Bearer xxx` / `Basic xxx`（单独出现） | `Bearer ***` / `Basic ***` |
+| `Authorization:` / `Proxy-Authorization:` | **整段**（含 Basic/Digest/NTLM 后的凭据）替换为 `***` |
+| `api_key/token/cookie/password/secret` + `=`/`:`/`：` | 值替换为 `***`；支持 JSON 引号值（`"api_key": "..."`）与全角冒号（`token：...`） |
+| URL 里的 `user:pass@host` | 用 hostname + port 重建主机，凭据不落盘；无协议头的 `user:pass@ip` 抹成 `user:***@ip` |
+| 自由文本里的 `http(s)://...`（scheme 大小写均可） | 只保留 `scheme://host[:port]…（路径/参数已脱敏）` |
+| 无协议头链接（`www.hostize.com/s/token`） | 有路径/查询串时保留主机，其余抹掉；裸域名与文件名（`run.txt`）不动 |
 
 `.jsonl` 与文本行同源，字段为 `ts/module/run_id/service_id/stage/status/message`；
 完整分享链接只保存在 `runs` / `artifacts` / 证据目录，不写日志。
@@ -1072,6 +1077,12 @@ download_hash_passed / replay_passed / failed / blocked / skipped / unprocessed`
 另有 `rates`（plan_rate/upload_rate/download_rate/end_to_end_rate/replay_rate/failure_rate）、
 `by_language`、`by_generation_source`、`by_error_code`、`by_domain`、
 `timing`（wall/item 合计与均值）、`model`（calls/budget/cost=unknown）、`trace`（可重算命令）。
+
+`by_language` / `by_generation_source` 的取值来自批次项 `detail`：
+`detail.observation.language`（或 `detail.language`）与 `detail.upload.source`。
+**full 批次与 plan 批次写同一组字段**：上传成功后 `train_upload` 回填
+`observation.detected_language` 与 `sequence.source`，复用旧 artifact 时回落到
+`services.language` 与旧上传 run 的序列来源。两者都取不到才记为 `unknown`。
 
 判定规则：
 

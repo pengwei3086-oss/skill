@@ -13,6 +13,7 @@ import json
 import re
 import socketserver
 import threading
+import time
 import uuid
 from datetime import datetime
 from urllib.parse import quote, unquote, urlparse
@@ -21,6 +22,19 @@ UPLOADS: dict[str, dict] = {}
 
 #: 测试用「页面改版」开关：打开后对应页面的控件 id 变化，用于验证回放失效检测
 MUTATIONS: dict[str, bool] = {}
+
+
+def _expired(record: dict) -> bool:
+    """``?ttl=N`` 设的截止时间是否已过；没设 TTL 的链接永不过期（Step9 前置）。"""
+    deadline = record.get("ttl_deadline")
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def _remaining(record: dict) -> float | None:
+    deadline = record.get("ttl_deadline")
+    if deadline is None:
+        return None
+    return max(0.0, deadline - time.monotonic())
 
 
 def _page(title: str, body: str, script: str = "") -> bytes:
@@ -212,6 +226,13 @@ document.getElementById('file').addEventListener('change', function () {
             record = UPLOADS.get(file_id)
             if not record:
                 return self._send(b"<h1>410 Gone</h1>", 410)
+            if _expired(record):
+                return self._send(b"<h1>410 Gone - link expired</h1>", 410)
+            # ?ttl=N：首次访问时起算，N 秒后该链接（含下载动作）返回 410。
+            if "ttl" in query and "ttl_deadline" not in record:
+                seconds = max(0.0, float(query.get("ttl") or 0))
+                record["ttl_seconds"] = seconds
+                record["ttl_deadline"] = time.monotonic() + seconds
             if record.get("one_time") and record.get("consumed"):
                 return self._send(b"<h1>410 Gone - link already used</h1>", 410)
             if query.get("password") == "1":
@@ -267,6 +288,12 @@ document.getElementById('file').addEventListener('change', function () {
             record = UPLOADS.get(file_id)
             if not record:
                 return self._send(b"not found", 404, "text/plain")
+            if _expired(record):
+                return self._send(b"<h1>410 Gone - link expired</h1>", 410)
+            # ?fail=once：第一次 503，之后 200 —— 模拟「暂时失败不等于是过期」。
+            if query.get("fail") == "once" and not record.get("failed_once"):
+                record["failed_once"] = True
+                return self._send(b"<h1>503 Service Unavailable</h1>", 503)
             if query.get("html") == "1":
                 return self._send(b"<!DOCTYPE html><html><body>Not a file</body></html>")
             if query.get("one") == "1":
@@ -274,6 +301,7 @@ document.getElementById('file').addEventListener('change', function () {
                     return self._send(b"<h1>410 Gone</h1>", 410)
                 record["one_time"] = True
                 record["consumed"] = True
+            record["downloads"] = int(record.get("downloads") or 0) + 1
             if query.get("as") == "html":
                 # 站点把 HTML 当文件托管：内容类型 text/html、无 attachment（F09/F13 交互）
                 return self._send(record["data"], 200, "text/html; charset=utf-8")
@@ -287,6 +315,12 @@ document.getElementById('file').addEventListener('change', function () {
             record = UPLOADS.get(file_id)
             if not record:
                 return self._send(b"not found", 404, "text/plain")
+            if _expired(record):
+                return self._send(b"<h1>410 Gone - link expired</h1>", 410)
+            # ?fail=once：第一次 503，第二次正常返回；用于区分「暂态失败」与「已过期」
+            if query.get("fail") == "once" and not record.get("failed_once"):
+                record["failed_once"] = True
+                return self._send(b"<h1>503 Service Unavailable</h1>", 503)
             if query.get("html") == "1":
                 return self._send(b"<!DOCTYPE html><html><body>Error: file unavailable</body></html>")
             if query.get("one") == "1":
@@ -301,6 +335,7 @@ document.getElementById('file').addEventListener('change', function () {
             data = record["data"]
             if query.get("tamper") == "1" and data:
                 data = bytes([data[0] ^ 0xFF]) + data[1:]
+            record["downloads"] = int(record.get("downloads") or 0) + 1
             if query.get("as") == "html":
                 # 站点把 HTML 当文件托管：内容类型 text/html、无 attachment（F09/F13 交互）
                 return self._send(data, 200, "text/html; charset=utf-8")
@@ -308,6 +343,27 @@ document.getElementById('file').addEventListener('change', function () {
                 data, 200, "application/octet-stream",
                 {"Content-Disposition": f'attachment; filename="{record["filename"]}"'},
             )
+
+        if path.startswith("/status/"):
+            # 公开状态查询：只读，不消耗下载次数、不触发一次性语义（Step9 前置）。
+            file_id = path[8:]
+            record = UPLOADS.get(file_id)
+            if not record:
+                return self._json({"exists": False, "id": file_id}, 404)
+            remaining = _remaining(record)
+            return self._json({
+                "exists": True,
+                "id": file_id,
+                "filename": record.get("filename", ""),
+                "size": record.get("size", 0),
+                "consumed": bool(record.get("consumed")),
+                "one_time": bool(record.get("one_time")),
+                "failed_once": bool(record.get("failed_once")),
+                "downloads": int(record.get("downloads") or 0),
+                "ttl_seconds": record.get("ttl_seconds"),
+                "remaining_seconds": None if remaining is None else round(remaining, 2),
+                "expired": _expired(record),
+            })
 
         if path.startswith("/auth/"):
             file_id = path[6:]

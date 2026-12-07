@@ -814,6 +814,39 @@ def run_batch_full(args: argparse.Namespace) -> int:
     for service in loaded.services:
         service_map.setdefault(service["url"], service)
 
+    def _source_of_artifact(artifact: dict) -> dict:
+        """复用旧 artifact 时回查当初生成它的上传 run 的序列来源。"""
+        run = store.get_run((artifact or {}).get("run_id") or "") or {}
+        sequence_id = run.get("sequence_id") or ""
+        sequence = store.get_sequence(sequence_id) if sequence_id else None
+        source = getattr(sequence, "source", "") if sequence else ""
+        return {"upload": {"source": source, "reused_from_run": run.get("run_id", "")}}
+
+    def _detail_from_upload(base: dict, up: dict) -> dict:
+        """把上传结果的页面语言与生成来源并入 detail，供批次统计拆分。
+
+        plan 批次用 ``observation.detected_language`` / ``upload.source``；
+        full 批次此前两者都缺，整批被统计成 unknown。
+        """
+        observation = up.get("observation") or {}
+        sequence = up.get("sequence") or {}
+        out = dict(base)
+        language = observation.get("detected_language") or ""
+        if language:
+            out["language"] = language
+            out["observation"] = {**(out.get("observation") or {}),
+                                  "language": language,
+                                  "lang": observation.get("lang", "")}
+        if sequence:
+            out["upload"] = {
+                **(out.get("upload") or {}),
+                "source": sequence.get("source", ""),
+                "steps": sequence.get("steps", 0),
+                "version": sequence.get("version", 0),
+                "save_action": sequence.get("save_action", ""),
+            }
+        return out
+
     def work(item: dict, attempt: int, manager) -> dict:
         service = service_map.get(item["entry_url"]) or {
             "url": item["entry_url"], "domain": item["domain"],
@@ -821,6 +854,12 @@ def run_batch_full(args: argparse.Namespace) -> int:
         }
         service_id = store.upsert_service(service)
         detail: dict = {"attempt": attempt}
+        # 复用路径不经过上传，语言从 services 取（上传成功时会写回该字段）；
+        # 生成来源从旧 artifact 对应的上传 run 反查，避免复用项掉进 unknown。
+        known = store.get_service(service_id) or {}
+        if known.get("language"):
+            detail["language"] = known["language"]
+            detail["observation"] = {"language": known["language"]}
         reason = ""
 
         artifact_id = item.get("artifact_id") or ""
@@ -831,7 +870,8 @@ def run_batch_full(args: argparse.Namespace) -> int:
                 "service_id": service_id,
                 "artifact_id": artifact_id,
                 "share_url": artifact.get("share_url", ""),
-                "detail": {**detail, "reused_artifact": True, "already_downloaded": True},
+                "detail": {**detail, "reused_artifact": True, "already_downloaded": True,
+                           **_source_of_artifact(artifact)},
             }
 
         if artifact and artifact.get("share_url"):
@@ -850,7 +890,8 @@ def run_batch_full(args: argparse.Namespace) -> int:
                         "share_url": artifact.get("share_url", ""),
                         "download_run_id": down.get("run_id", ""),
                         "detail": {**detail, "reused_artifact": True,
-                                   "download": down.get("status")},
+                                   "download": down.get("status"),
+                                   **_source_of_artifact(artifact)},
                     }
                 if down.get("error_code") in {"NETWORK_ERROR", "TIMEOUT"}:
                     return {
@@ -861,7 +902,8 @@ def run_batch_full(args: argparse.Namespace) -> int:
                         "download_run_id": down.get("run_id", ""),
                         "error_code": down.get("error_code", ""),
                         "error": down.get("error", ""),
-                        "detail": {**detail, "reused_artifact": True},
+                        "detail": {**detail, "reused_artifact": True,
+                                   **_source_of_artifact(artifact)},
                     }
                 reason = f"复用下载失败({down.get('error_code')})"
             else:
@@ -875,6 +917,8 @@ def run_batch_full(args: argparse.Namespace) -> int:
             output_dir=run_dir.parent.parent,
             link_timeout_ms=int(args.link_timeout * 1000),
         )
+        # 语言/来源随上传结果一起写进 detail；后面的成功/失败分支都复用这份 detail
+        detail = _detail_from_upload(detail, up)
         if up["status"] != "succeeded":
             status = "blocked" if up["status"] in ("blocked", "no_upload_entry") else "failed"
             return {

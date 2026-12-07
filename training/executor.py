@@ -1755,6 +1755,7 @@ def train_upload(
         "test_file": {},
         "sequence": {},
         "planning": {},
+        "observation": {},
         "execution": {},
         "evidence_dir": str(evidence_dir),
         "elapsed": 0.0,
@@ -1865,6 +1866,30 @@ def train_upload(
                 return result
         else:
             result["planning"] = {"source": "external", "model_enabled": False, "llm_rounds": 0}
+
+        # 页面语言：规划时直接用规划器的判断（它在导航后的最终快照上算过），
+        # 外部次序表没有判断，就在当前页面上再测一次。批次统计按语言拆分依赖这里：
+        # full 批次不经过 plan 模式，缺了这段整批都会落进 unknown。
+        language = plan_outcome.language if plan_outcome is not None else ""
+        language_evidence = plan_outcome.language_evidence if plan_outcome is not None else ""
+        if not language:
+            from training.analyzer import detect_language
+
+            language, language_evidence = detect_language(snapshot)
+        result["observation"] = {
+            "url": snapshot.url,
+            "title": snapshot.title,
+            "lang": snapshot.lang,
+            "detected_language": language,
+            "language_evidence": language_evidence,
+            "file_inputs": len(snapshot.file_inputs),
+            "frames": snapshot.frames,
+        }
+        if language:
+            # 写进 services：复用旧 artifact 的批次项没有上传结果，统计会回落到这里
+            store.upsert_service(
+                {**service, "language": language, "language_evidence": language_evidence}
+            )
 
         seq.note = (
             f"上传实测 run={run_id}；仅验证到分享页可达，未做下载校验"

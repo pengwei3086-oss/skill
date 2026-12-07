@@ -4,12 +4,12 @@
 按次序表回放」的训练链路。
 
 **验收状态（2026-12-06，T06 刷新）**：`python -m training.workflow --mode acceptance`
-默认跑 13 组自测 **152/152**（原 89 + T01–T05 正反例 42 + T06 并发/文件边界 21）、独立契约 **12/12**、工作流自测 **6/6**，
+默认跑 13 组自测 **154/154**（原 89 + T01–T05 正反例 42 + T06 并发/文件边界 21 + 本次 2）、独立契约 **12/12**、工作流自测 **6/6**，
 三项分母都写进 `workflow.json` 的 `test_totals` 并与发布分母核对。T01–T05 修复了 F01–F11，
 **T06 修复了 F12/F13**：单站调用改为任务局部计数并与全局对账、真实双浏览器并发 + SQLite 同写、
 硬中断保留已完成项、HTML 只探测头部、直链下载按上限早拒并分块落盘（默认 64MB，仅小探针实测）。
 裁剪套件或分母不符返回 `incomplete`（exit 8），不再以 0 冒充通过。
-历史说明见 [验收报告](验收报告_2026-12-04.md)，统一验收和 skill 调用方式见 [WORKFLOW.md](WORKFLOW.md)。
+历史说明见 [验收报告](验收报告_2026-12-04.md)，统一验收和 skill 调用方式见 [WORKFLOW.md](WORKFLOW.md)；Step9 验收矩阵与前置 fixture（**准备稿，Step9 本体未实现**）见 [STEP9_TEST_MATRIX.md](STEP9_TEST_MATRIX.md)。
 
 **当前进度：Step1（统一输入/入口/配置）、Step2（契约版本化、数据库迁移、重导出）、
 Step3（会话化浏览器、稳定定位、条件等待）、Step4（规则/LLM 规划与计划校验）、
@@ -33,7 +33,9 @@ Step9+（保存时间验证）尚未实现，本文件不会把未实现的能�
 - `verify_all.py`：**自动化回归测试**（读清单 + 库内次序表，逐条回放并验收）
 - `tests/check_browser.py`、`tests/check_planner.py`、`tests/check_executor.py`、
   `tests/check_downloader.py`、`tests/check_replay.py`、`tests/check_batch.py`、
-  `tests/check_stats.py`：Step3/4/5/6/7/8-1/8-2 自测（89 项）
+  `tests/check_stats.py`：Step3/4/5/6/7/8-1/8-2 自测（91 项；本轮 batch +1、stats +1）
+- `tests/check_contract_examples.py`：校验 `data_interface.md` 的 JSON 示例（跳过占位符块）
+- `tests/check_step9_fixtures.py`：Step9 前置 fixture（TTL 到期 / 暂态失败 / 状态查询）
 - `tests/check_t01.py`–`check_t05.py`：修复项正反例（42 项），T07 起由 workflow 默认执行
 - `tests/check_t06.py`：并发/调用计数/文件边界正反例（21 项），T06 起由 workflow 默认执行
 
@@ -478,9 +480,9 @@ python -m training.train --mode plan --url hostize.com --output-dir training/out
 python -m training.train --mode export --export-dir training/output/exports
 #   期望: 9 份次序表（迁移后 8 download + 1 upload），manifest.json 写入
 
-# 6. 契约示例可用作校验
-python -c "import json,re;from training.models import OperationSequence,validate_sequence;t=open('training/data_interface.md',encoding='utf-8').read();[print(i,len(validate_sequence(OperationSequence.from_dict(json.loads(b))))) for i,b in enumerate(re.findall(chr(96)*3+'json\n(.*?)'+chr(96)*3,t,re.S),1)]"
-#   期望: 三个示例的问题数都是 0
+# 6. 契约示例可用作校验（只解析能解析的块；带 <占位符> 的片段跳过）
+python -m training.tests.check_contract_examples
+#   期望: 3 个序列示例问题数都为 0；数据示例若干；占位符块 skip（不算失败）
 
 # 7. 浏览器会话自测（本地样例页面，不联网）
 python -m training.tests.check_browser
@@ -544,7 +546,7 @@ python -m training.train --mode replay --url hostize.com \
 
 # 19. 批量训练自测（本地站点；选择/重试/中断恢复/复用/重传）
 python -m training.tests.check_batch
-#   期望: 6/6 通过
+#   期望: 7/7 通过；含「full 批次 by_language 与 by_generation_source 不为 unknown」
 
 # 20. 小样本批量规划（默认 5 个；失败隔离，可恢复）
 python -m training.train --mode plan --batch --limit 5 --delay 1 \
@@ -559,7 +561,7 @@ python -m training.train --mode full --batch --resume latest --only-failed \
 
 # 22. Step8 第二阶段自测（日志脱敏/预算/并发/统计口径/CLI 重算；不联网）
 python -m training.tests.check_stats
-#   期望: 9/9 通过
+#   期望: 10/10 通过；含 8 种脱敏边界形态与摘要 run 字段
 
 # 23. 并发批量规划 + 结构化日志 + 统计
 python -m training.train --mode plan --batch --limit 3 --concurrency 2 --delay 0 \
@@ -591,7 +593,7 @@ python -m training.tests.check_t05   # 期望: 7/7 通过（F11 统一规划器�
 
 # 28. T06 并发与文件边界（真实双浏览器 + SQLite 同写；不联网）
 python -m training.tests.check_t06
-#   期望: 21/21 通过；与上面 131 项合计 152 项分母
+#   期望: 21/21 通过；与上面 131 项合计 154 项分母
 ```
 
 `list` 模式不碰浏览器的验证方式（进程内检查模块）：
@@ -857,7 +859,7 @@ python -m training.tests.check_planner
 
 **实测（2026-12-04）**：
 
-- `python -m training.tests.check_stats`：9/9 通过（脱敏、格式、预算、并发隔离、统计口径、CLI 重算）。
+- `python -m training.tests.check_stats`：10/10 通过（脱敏含 8 种边界形态、格式、预算、并发隔离、统计口径、摘要 run 字段、CLI 重算）。
 - 3 站批量规划、`--concurrency 2`：3 站 `planned`，耗时约 12s（串行约 30s），
   批次 `completed`，`batch_stats.json` 与日志落盘。
 - hostize 单站 `--mode full --batch`：上传+下载哈希通过，端到端 1/1。

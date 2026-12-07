@@ -279,6 +279,10 @@ def checkpoint_payload(store, batch_id: str) -> dict:
                 "attempts": item["attempts"],
                 "artifact_id": item["artifact_id"],
                 "share_url": item["share_url"],
+                # 摘要里直接带上两个 run，省掉 artifact→runs 再查一跳；
+                # 字段与 DB 的 batch_items 同名，恢复/追溯口径一致。
+                "upload_run_id": item.get("upload_run_id") or "",
+                "download_run_id": item.get("download_run_id") or "",
                 "error_code": item["error_code"],
                 "error": item["error"],
                 "detail": item["detail"],

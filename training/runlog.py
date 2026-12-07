@@ -27,24 +27,52 @@ from urllib.parse import urlsplit
 # --------------------------------------------------------------------------- #
 # 脱敏
 # --------------------------------------------------------------------------- #
-#: 明显的密钥/凭据形态；顺序有意义（先处理 sk- 再处理通用 key=）
+#: 明显的密钥/凭据形态；顺序有意义（先整段 Authorization，再通用 key=value）
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "sk-***"),
-    (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{6,}"), r"\1 ***"),
+    # Authorization/Proxy-Authorization 整段：Basic/Digest/NTLM 后面的凭据一起抹掉，
+    # 否则只换掉方案名、把 base64 留在日志里（实测泄漏）。
     (
         re.compile(
-            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|"
-            r"cookie|set-cookie|password|passwd|secret|authorization)"
-            r"(\s*[=:]\s*)([^\s&;,'\"]{3,})"
+            r"(?i)\b(authorization|proxy-authorization)"
+            r"(\s*[\"']?\s*[=:：]\s*)"
+            r"(?:(?:basic|bearer|digest|ntlm|negotiate)\s+)?"
+            r"[A-Za-z0-9._~+/=\-]{4,}"
         ),
         r"\1\2***",
     ),
-    (re.compile(r"(?i)(llm_api_key|openai_api_key)\s*[=:]\s*\S+"), r"\1=***"),
+    (re.compile(r"(?i)\b(bearer|basic|digest|ntlm|negotiate)\s+[A-Za-z0-9._~+/=\-]{6,}"),
+     r"\1 ***"),
+    # 通用 key: value。允许 JSON 引号（"api_key": "..."）与全角冒号（token：xxx）。
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|token|"
+            r"cookie|set-cookie|password|passwd|secret)"
+            r"(\s*[\"']?\s*[=:：]\s*)"
+            r"[\"'“”]?([^\s&;,\"'“”<>）)]{3,})[\"'“”]?"
+        ),
+        r"\1\2***",
+    ),
+    (re.compile(r"(?i)(llm_api_key|openai_api_key)\s*[=:：]\s*\S+"), r"\1=***"),
+)
+
+#: URL 里的账号信息 ``user:pass@host``（无 scheme 时也要处理；密码段抹掉）
+_USERINFO = re.compile(
+    r"(?i)\b([a-z0-9._%+\-]{1,64}):([^\s@/]{3,})@"
+    r"(?=[a-z0-9.\-]+\.[a-z0-9\-]+|\d{1,3}(?:\.\d{1,3}){3})"
 )
 
 #: 自由文本里的完整 URL；分享链接的路径/token 不应进日志。
 #: 大小写不敏感：``HTTPS://user:pass@host/...`` 同样是凭据泄漏。
 _URL_IN_TEXT = re.compile(r"(?i)\bhttps?://[^\s\"'<>）)]+")
+
+#: 无协议头的链接（``www.hostize.com/s/token``）；只有带路径/查询串时才处理，
+#: 裸域名与文件名（``run.txt``）不动。
+_BARE_URL = re.compile(
+    r"(?i)(?<![\w@./-])"
+    r"((?:www\.)?(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})"
+    r"(/[^\s\"'<>）)]*)?"
+)
 
 #: 分享链接常见路径前缀；只用于说明，不参与判断
 _SHARE_HINTS = ("/s/", "/d/", "/f/", "/file/", "/download/", "/share/")
@@ -57,9 +85,20 @@ def mask_text(text: str) -> str:
     out = str(text)
     for pattern, replacement in _SECRET_PATTERNS:
         out = pattern.sub(replacement, out)
+    out = _USERINFO.sub(r"\1:***@", out)
     # 链接只留 scheme + host：分享 token 常常就在路径里
     out = _URL_IN_TEXT.sub(lambda m: mask_url(m.group(0)), out)
+    out = _BARE_URL.sub(_mask_bare_url, out)
     return out
+
+
+def _mask_bare_url(match: re.Match[str]) -> str:
+    """无协议头链接：有路径/参数就只留主机，裸域名原样返回。"""
+    host = match.group(1)
+    tail = match.group(2) or ""
+    if not tail or tail == "/":
+        return match.group(0)
+    return f"{host}…（路径/参数已脱敏）"
 
 
 def mask_url(url: str) -> str:

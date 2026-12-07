@@ -73,6 +73,33 @@ def test_mask_text() -> str:
     return "4 类凭据均被替换，普通文本保留"
 
 
+def test_mask_edge_cases() -> str:
+    """真实日志里出现过的边界形态：只抹敏感段，别把普通文字吃掉。"""
+    probes = [
+        ("JSON 引号值", '{"api_key": "abcdEFGH12345678"}', ["abcdEFGH12345678"]),
+        ("Authorization Basic", "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+         ["dXNlcjpwYXNzd29yZA"]),
+        ("全角冒号", "token：abc123456", ["abc123456"]),
+        ("无协议头分享链接", "link www.hostize.com/s/HwAiEypiG4", ["HwAiEypiG4", "/s/"]),
+        ("大写 scheme", "HTTPS://files.example.test/s/UPPERTOKEN", ["UPPERTOKEN"]),
+        ("代理账号", "proxy user:pass@10.0.0.1:8080", ["pass"]),
+        ("Bearer", "authorization: Bearer eyJhbGciOiJIUzI1NiJ9", ["eyJhbGciOiJIUzI1NiJ9"]),
+        ("cookie=", "cookie=sessionid123", ["sessionid123"]),
+    ]
+    for name, raw, secrets in probes:
+        masked = runlog.mask_text(raw)
+        for secret in secrets:
+            assert secret not in masked, f"{name} 泄漏 {secret}: {masked}"
+    # 链接只留主机，普通文本/文件名/模块路径不动
+    masked = runlog.mask_text("token=abc normal text stays run.txt training.data_interface.md")
+    assert masked == "token=*** normal text stays run.txt training.data_interface.md", masked
+    # 带账号的 URL 也要去掉 user:pass
+    url = runlog.mask_url("https://user:pass@files.example.test/s/T?token=x")
+    assert "user" not in url and "pass" not in url, url
+    assert "files.example.test" in url, url
+    return f"{len(probes)} 种形态无泄漏；普通文本/文件名保留"
+
+
 def test_mask_url() -> str:
     url = "https://files.example.test/s/SYNTHETIC-SHARE-TOKEN?token=secret123"
     masked = runlog.mask_url(url)
@@ -311,7 +338,13 @@ def test_checkpoint_counts(tmp: Path) -> str:
     payload = checkpoint_payload(store, batch_id)
     assert payload["counts"]["pending"] == 1
     assert payload["items"][0]["entry_url"] == "https://a.test"
-    return "检查点计数与明细可读"
+    # 摘要里的 run 字段与 DB 同名：恢复/追溯不用再从 artifact 多查一跳
+    store.update_batch_item(batch_id, "https://a.test", status="uploaded",
+                            upload_run_id="run_up_1", download_run_id="run_down_1")
+    item = checkpoint_payload(store, batch_id)["items"][0]
+    assert item["upload_run_id"] == "run_up_1", item
+    assert item["download_run_id"] == "run_down_1", item
+    return "检查点计数、明细与 upload/download run 字段可读"
 
 
 # --------------------------------------------------------------------------- #
@@ -319,6 +352,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         check("日志脱敏：文本", test_mask_text)
+        check("日志脱敏：边界形态", test_mask_edge_cases)
         check("日志脱敏：URL", test_mask_url)
         check("日志格式与落盘", lambda: test_runlog_format(tmp))
         check("模型调用预算", test_budget)
