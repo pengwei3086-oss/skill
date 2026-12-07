@@ -1767,6 +1767,14 @@ def _safe_name(text: str) -> str:
 # --------------------------------------------------------------------------- #
 # 上传训练
 # --------------------------------------------------------------------------- #
+def _nav_evidence(session) -> dict:
+    """F-08-06：把导航重试情况整理成可落盘的字段。"""
+    return {
+        "nav_retry": bool(getattr(session, "nav_retry", False)),
+        "nav_attempts": int(getattr(session, "nav_attempts", 1) or 1),
+    }
+
+
 def train_upload(
     service: dict,
     test_file: str = "",
@@ -1860,6 +1868,7 @@ def train_upload(
             store.finish_run(run_id, "failed", error_code="NETWORK_ERROR",
                              error_message=session.error, phase="navigate")
             result.update(status="page_error", error_code="NETWORK_ERROR", error=session.error)
+            result["planning"] = _nav_evidence(session)
             return result
 
         snapshot = session.observe(settle=True)
@@ -1867,6 +1876,7 @@ def train_upload(
             store.finish_run(run_id, "failed", error_code="NETWORK_ERROR",
                              error_message=snapshot.error, phase="navigate")
             result.update(status="page_error", error_code="NETWORK_ERROR", error=snapshot.error)
+            result["planning"] = _nav_evidence(session)
             return result
 
         _screenshot(session, evidence_dir / "01-upload-page.png")
@@ -1898,7 +1908,11 @@ def train_upload(
 
         # ---- 规划（未给定次序表时）----
         if seq is None:
-            from training.analyzer import Planner, llm_task_counts
+            from training.analyzer import (
+                Planner,
+                llm_task_counts,
+                planning_evidence,
+            )
 
             active = planner if planner is not None else Planner.from_config()
             with llm_task_counts() as counts:
@@ -1915,6 +1929,10 @@ def train_upload(
                 "budget_rejected": counts.budget_rejected,
                 "candidates": plan_outcome.candidates,
             }
+            # F-08-04：submit_missing / submit_strategy / selector_stability 落摘要，
+            # 批量结果不用再从步骤表反推；F-08-06 顺带记导航是否重试过。
+            result["planning"].update(planning_evidence(plan_outcome))
+            result["planning"].update(_nav_evidence(session))
             seq = plan_outcome.seq
             if seq is None:
                 code = "NO_UPLOAD_ENTRY" if plan_outcome.skip_reason == "NO_UPLOAD_ENTRY" else "INVALID_PLAN"
@@ -1928,6 +1946,7 @@ def train_upload(
                 return result
         else:
             result["planning"] = {"source": "external", "model_enabled": False, "llm_rounds": 0}
+            result["planning"].update(_nav_evidence(session))
 
         # 页面语言：规划时直接用规划器的判断（它在导航后的最终快照上算过），
         # 外部次序表没有判断，就在当前页面上再测一次。批次统计按语言拆分依赖这里：

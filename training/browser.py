@@ -295,6 +295,24 @@ function sbNearFile(el) {
     return false;
   } catch (e) { return false; }
 }
+function sbInDialog(el) {
+  // F-08-05：对话框与 cookie banner 里的「Continue / Accept」是同意按钮，不是提交。
+  let node = el;
+  let guard = 0;
+  while (node && node.nodeType === 1 && guard++ < 12) {
+    const t = node.tagName.toLowerCase();
+    if (t === 'dialog') return true;
+    const role = (node.getAttribute && (node.getAttribute('role') || '')).toLowerCase();
+    if (role === 'dialog' || role === 'alertdialog') return true;
+    if (t !== 'body' && t !== 'html') {
+      const cls = (typeof node.className === 'string') ? node.className : '';
+      const blob = ((node.id || '') + ' ' + cls + ' ' + (node.getAttribute && node.getAttribute('aria-label') || '')).toLowerCase();
+      if (/cookie|consent|gdpr/.test(blob)) return true;
+    }
+    node = node.parentElement;
+  }
+  return false;
+}
 function sbDescribe(el, root, shadowHost) {
   const tag = el.tagName.toLowerCase();
   let selector = sbPath(root, el);
@@ -335,6 +353,7 @@ function sbDescribe(el, root, shadowHost) {
     region: sbRegion(el),
     in_form: !!(el.closest && el.closest('form')),
     near_file: sbNearFile(el),
+    in_dialog: sbInDialog(el),
     tag_index: 0
   };
 }
@@ -431,6 +450,60 @@ _JS_FINGERPRINT = r"""() => ({
 })"""
 
 
+#: F-08-06：只有「超时」和「连接层错误」才值得重试一次
+_NAV_RETRY_HINTS = ("timeout", "net::err", "econnreset", "connection reset",
+                    "tunnel connection failed", "err_connection")
+
+#: 这些错误重试也不会变（证书/域名/URL/被自己中止），直接返回第一次的结果
+_NAV_NO_RETRY_HINTS = ("cert_", "err_cert", "name_not_resolved", "err_name",
+                       "err_invalid_url", "err_aborted", "err_ssl")
+
+
+def _should_retry_nav(error: str) -> bool:
+    text = (error or "").lower()
+    if any(hint in text for hint in _NAV_NO_RETRY_HINTS):
+        return False
+    return any(hint in text for hint in _NAV_RETRY_HINTS)
+
+
+def _goto_once(session, url: str, wait_until: str, timeout_ms: int) -> str:
+    try:
+        response = session.page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+        session.last_status = int(getattr(response, "status", 0) or 0) if response else 0
+        session._settle_after_load()
+        return ""
+    except Exception as exc:  # noqa: BLE001
+        return f"{type(exc).__name__}: {exc}"
+
+
+def _nav_with_retry(session, url: str, wait_until: str, timeout_ms: int) -> str:
+    """打开页面；超时/网络错误时用 3 倍超时**再试一次**（有界，最多两次）。
+
+    浏览器导航比 curl 慢很多（R3 实测 3–10 倍），默认 12s 会把只是慢的站点
+    误判成 ``page_error``。这里不提高默认值，而是让「慢一次」有机会自愈：
+    重试只在失败后发生，成功路径的耗时完全不变。
+
+    重试前必须换一个新 page：上一次导航还挂在浏览器里，在同一个 page 上再
+    ``goto`` 会立刻以 ``net::ERR_ABORTED`` 失败（本地实测三种绕法里只有换页
+    有效），那样「重试」等于没试。
+    """
+    first = _goto_once(session, url, wait_until, timeout_ms)
+    if not first:
+        return ""
+    if not _should_retry_nav(first):
+        return first
+    session.nav_retry = True
+    session.nav_attempts = 2
+    try:
+        session._replace_page()
+    except Exception:  # noqa: BLE001 - 换页失败就退回原 page 再试
+        pass
+    second = _goto_once(session, url, wait_until, timeout_ms * 3)
+    if not second:
+        return ""
+    return f"{first}（重试 {timeout_ms * 3}ms 仍失败: {second}）"
+
+
 # --------------------------------------------------------------------------- #
 # 会话
 # --------------------------------------------------------------------------- #
@@ -449,6 +522,8 @@ class BrowserSession:
         self.consecutive_no_progress = 0
         self.actions: list[dict] = []
         self._frame_chain_cache: dict[Any, str] = {}
+        self.nav_attempts = 1          # F-08-06：导航总尝试次数（含重试）
+        self.nav_retry = False         # 是否因超时/网络错误重试过
         self._downloads: list[Any] = []
         self._url_before_action: str = ""
         self._closed = False
@@ -498,17 +573,29 @@ class BrowserSession:
         return self._closed
 
     # ---- 导航 ----
-    def goto(self, url: str, timeout_ms: int | None = None) -> str:
-        """在当前页面导航（复用同一 context，不清 Cookie）。"""
-        timeout = timeout_ms or CONFIG.get("nav_timeout_ms", 12000)
+    def _replace_page(self):
+        """在同一条 context 里换一个新 page（导航重试用）。Cookie / 存储都保留。"""
+        old = self.page
+        page = self.context.new_page()
+        page.set_default_timeout(CONFIG.get("page_timeout_ms", 8000))
+        page.on("download", self._on_download)
+        self.page = page
         try:
-            response = self.page.goto(url, wait_until="domcontentloaded", timeout=timeout)
-            self.last_status = int(getattr(response, "status", 0) or 0) if response else 0
-            self._settle_after_load()
-            self.error = ""
-        except Exception as exc:  # noqa: BLE001
+            if not old.is_closed():
+                old.close()
+        except Exception:  # noqa: BLE001
+            pass
+        return page
+
+    def goto(self, url: str, timeout_ms: int | None = None) -> str:
+        """在当前页面导航（复用同一 context，不清 Cookie）。
+
+        F-08-06：超时/网络错误时按 3 倍超时重试一次，并置 ``nav_retry``。
+        """
+        timeout = timeout_ms or CONFIG.get("nav_timeout_ms", 12000)
+        self.error = _nav_with_retry(self, url, "domcontentloaded", timeout)
+        if self.error:
             self.last_status = 0
-            self.error = f"{type(exc).__name__}: {exc}"
         return self.error
 
     def _settle_after_load(self, budget_ms: int = 2500) -> None:
@@ -1132,6 +1219,7 @@ def _to_control(raw: dict) -> ControlInfo:
             "region": raw.get("region", ""),
             "in_form": bool(raw.get("in_form", False)),
             "near_file": bool(raw.get("near_file", False)),
+            "in_dialog": bool(raw.get("in_dialog", False)),
         },
     )
 
@@ -1210,12 +1298,7 @@ class SessionManager:
         self._sessions.append(session)
         self.opened_count += 1
         timeout = timeout_ms or CONFIG.get("nav_timeout_ms", 12000)
-        try:
-            response = page.goto(url, wait_until=wait_until, timeout=timeout)
-            session.last_status = int(getattr(response, "status", 0) or 0) if response else 0
-            session._settle_after_load()
-        except Exception as exc:  # noqa: BLE001
-            session.error = f"{type(exc).__name__}: {exc}"
+        session.error = _nav_with_retry(session, url, wait_until, timeout)
         return session
 
     def close(self) -> None:

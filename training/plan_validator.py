@@ -60,6 +60,15 @@ KEYWORDS: dict[str, tuple[str, ...]] = {
         "enviar", "compartir", "continuar",
         "absenden", "senden", "weiter", "invia",
     ),
+    # F-08-03：只负责「开始传输」的按钮（Poursuivre / Начать загрузку / Démarrer）。
+    # 单独成一组是为了不动 "submit" 语义：这类按钮不给 "submit" 角色，由 analyzer
+    # 在「没有提交控件」时才拿来补一次有界点击。
+    "start_trigger": (
+        "poursuivre", "démarrer", "demarrer", "commencer", "lancer",
+        "начать", "start transfer", "start upload", "start sending",
+        "iniciar", "empezar", "übertragen", "başlat",
+        "开始上传", "开始传输", "下一步",
+    ),
     "link_box": (
         "link", "url", "share link", "copy link",
         "链接", "链接地址", "复制链接",
@@ -192,6 +201,9 @@ def _roles_for(control: ControlInfo) -> tuple[list[str], float]:
         if control.control_type == "link" and _hits(blob, "entry"):
             roles.append("entry_link")
             score = max(score, 4.0)
+        if _hits(blob, "start_trigger"):
+            roles.append("start_trigger")
+            score = max(score, 3.5)
     if control.control_type == "text_input":
         if "link" in blob or "url" in blob or control.readonly or control.extra.get("readonly"):
             roles.append("link_box")

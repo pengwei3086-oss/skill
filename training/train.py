@@ -342,6 +342,13 @@ def train_one(manager, service: dict, plans_dir: Path, store,
             "navigation": up.navigation,
         }
 
+        # F-08-04：plan 模式也把规划期判断写进摘要，批量结果可直接读取
+        from training.analyzer import planning_evidence
+
+        result["planning"] = planning_evidence(up)
+        result["planning"]["nav_retry"] = bool(getattr(session, "nav_retry", False))
+        result["planning"]["nav_attempts"] = int(getattr(session, "nav_attempts", 1) or 1)
+
         result["upload"] = _persist_outcome(store, service_id, up, plans_dir)
 
         # 下载计划必须基于真实分享页；首页规划阶段明确不生成，避免假计划
@@ -703,6 +710,7 @@ def run_batch_plan(args: argparse.Namespace) -> int:
                         "file_inputs": (r.get("observation") or {}).get("file_inputs", 0),
                         "frames": (r.get("observation") or {}).get("frames", []),
                     },
+                    "planning": r.get("planning") or {},
                     "llm_calls": bucket["llm_calls"],
                     "llm_errors": bucket["llm_errors"],
                     "elapsed": r.get("elapsed", 0.0),
@@ -845,6 +853,10 @@ def run_batch_full(args: argparse.Namespace) -> int:
                 "version": sequence.get("version", 0),
                 "save_action": sequence.get("save_action", ""),
             }
+        # F-08-04：规划期判断随上传结果一起进 batch item detail（run_summary 同源）
+        planning = up.get("planning") or {}
+        if planning:
+            out["planning"] = planning
         return out
 
     def work(item: dict, attempt: int, manager) -> dict:

@@ -129,6 +129,42 @@ class PlanOutcome:
         }
 
 
+def planning_evidence(outcome: "PlanOutcome") -> dict:
+    """F-08-04：把规划期的关键判断整理成可直接写进 ``run_summary.json`` 的小字典。
+
+    以前 ``submit_missing`` / ``selector_stability`` 只留在内存里的 ``details``
+    和 ``seq.note`` 里，批量跑完只能靠「计划里有没有 click 步」反推；R3 的表格就是
+    这么手工填出来的。这里统一成一段结构化证据，plan / full 两种模式共用。
+    """
+    details = outcome.details or {}
+    stability = details.get("selector_stability") or {}
+    if stability:
+        stability = {
+            "reloaded": bool(stability.get("reloaded")),
+            "checked": int(stability.get("checked") or 0),
+            "unique_now": int(stability.get("unique_now") or 0),
+            "unstable": [
+                {
+                    "step": item.get("step"),
+                    "selector": item.get("selector"),
+                    "before": item.get("before"),
+                    "after": item.get("after"),
+                }
+                for item in (stability.get("unstable") or [])
+            ],
+        }
+        if details.get("selector_stability", {}).get("error"):
+            stability["error"] = details["selector_stability"]["error"]
+    return {
+        "submit_missing": str(details.get("submit_missing") or ""),
+        "submit_strategy": str(details.get("submit_strategy") or ""),
+        "submit_selector": str(details.get("submit_selector") or ""),
+        "submit_text": str(details.get("submit_text") or ""),
+        "appeared_after_select": bool(details.get("appeared_after_select")),
+        "selector_stability": stability,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # 统一规划器
 # --------------------------------------------------------------------------- #
@@ -237,6 +273,30 @@ def _is_file_picker(text: str) -> bool:
     return any(word in lowered for word in _FILE_PICKER_WORDS)
 
 
+#: F-08-03：没有独立提交控件时，允许点一次「启动传输」——文案必须像这个意思
+_START_WORDS = (
+    "start", "send", "upload", "transfer", "share",
+    "poursuivre", "démarrer", "demarrer", "commencer", "lancer", "envoyer", "partager",
+    "начать", "загрузить", "отправить", "продолжить",
+    "empezar", "iniciar", "subir", "enviar", "compartir",
+    "hochladen", "senden", "übertragen",
+    "başlat", "yükle", "gönder",
+    "ابدأ", "ارفع", "مشاركة",
+    "开始上传", "开始", "上传", "发送", "分享", "继续", "下一步",
+)
+
+#: F-08-05：同意/关闭类文案——点了要么改隐私设置、要么把页面关掉，绝不能当提交
+_CONSENT_WORDS = (
+    "consent", "agree", "accept", "cookie", "gdpr", "privacy", "terms",
+    "cancel", "close", "dismiss", "reject", "decline", "refuse", "deny", "later",
+    "同意", "接受", "拒绝", "取消", "关闭", "稍后",
+    "accepter", "refuser", "fermer", "annuler",
+    "принять", "отклонить", "закрыть",
+    "aceptar", "rechazar", "cerrar",
+    "akzeptieren", "ablehnen", "schließen",
+)
+
+
 def _in_chrome(candidate) -> str:
     """F-08-02：控件是否位于页头/导航/页脚/大标题区域（这些位置的 <a> 是导航）。"""
     return str(candidate.control.extra.get("region") or "")
@@ -265,6 +325,14 @@ def _pick_submit(candidates: CandidateSet):
             continue
         if _in_chrome(candidate):
             continue
+        # F-08-05：对话框 / cookie banner 里的「Continue / Accept」是同意按钮，
+        # 点了要么关掉弹窗、要么改隐私设置，绝不能当提交（R3：largefile 的
+        # 提交步骤其实点的是 `#rgpd_ok_btn`）。
+        if control.extra.get("in_dialog"):
+            continue
+        if any(word in f"{candidate.label} {control.text} {control.aria_label}".lower()
+               for word in _CONSENT_WORDS):
+            continue
         pool.append(candidate)
     if not pool:
         return None
@@ -272,6 +340,57 @@ def _pick_submit(candidates: CandidateSet):
         if candidate.control.extra.get("in_form") or candidate.control.extra.get("near_file"):
             return candidate
     return pool[0] if len(pool) == 1 else None
+
+
+def _pick_start_button(candidates: CandidateSet, file_input=None):
+    """F-08-03：没有可靠提交控件时，挑一个「启动传输」按钮点一次。
+
+    R3 实测：grosfichiers 选完文件后停在第 2 步，必须点「Poursuivre」才开始传输；
+    wdho.ru 同理（「Начать загрузку」）。这些站点的文案不在 ``submit`` 关键词里，
+    所以 ``_pick_submit`` 找不到按钮，旧逻辑只能干等链接超时。
+
+    只在「文件框 + 明确的启动文案」时才点：
+    - 只接受 button / input[type=submit|button] / [role=button]（``control_type`` 为 button）；
+    - 必须可见、唯一、未禁用，且在同一 form 内或邻近文件框；
+    - 文案命中 ``_START_WORDS``，且不命中 ``_CONSENT_WORDS``（F-08-05）；
+    - 位于对话框 / cookie banner 内的一律不认（F-08-05）；
+    - 多个候选取「邻近文件框 + form 内 + 命中词数」最高者。
+    """
+    if file_input is None:
+        return None
+    best = None
+    best_score = 0.0
+    for candidate in candidates.candidates:
+        control = candidate.control
+        if control.control_type != "button":
+            continue
+        if not control.visible or not control.unique or control.disabled:
+            continue
+        if control.extra.get("in_dialog"):
+            continue
+        if not (control.extra.get("in_form") or control.extra.get("near_file")):
+            continue
+        if _in_chrome(candidate):
+            continue
+        text = " ".join(
+            part for part in (candidate.label, control.text, control.aria_label, control.name)
+            if part
+        ).lower()
+        if not text.strip() or _is_file_picker(text):
+            continue
+        if any(word in text for word in _CONSENT_WORDS):
+            continue
+        hits = [word for word in _START_WORDS if word in text]
+        if not hits:
+            continue
+        score = 1.0 + 0.5 * len(hits)
+        if control.extra.get("near_file"):
+            score += 3.0
+        if control.extra.get("in_form"):
+            score += 2.0
+        if score > best_score:
+            best, best_score = candidate, score
+    return best
 
 
 def _pick_link_box(candidates: CandidateSet):
@@ -422,24 +541,46 @@ def _rule_upload_steps(
                     details["appeared"] = submit.label
 
     if submit is not None:
+        details.update(
+            submit_strategy="submit",
+            submit_selector=submit.selector,
+            submit_text=(submit.label or submit.control.text or "")[:60],
+        )
+    else:
+        # F-08-03：「选择即上传」在真实站点上大面积不成立（R3：grosfichiers 要按
+        # 「Poursuivre」、wdho 要按「Начать загрузку」）。这里补一次有界的启动点击：
+        # 有把握才点，没把握就保持原样——绝不退回点标题/导航链接。
+        start_button = _pick_start_button(candidates, file_input)
+        if start_button is not None:
+            submit = start_button
+            details.update(
+                submit_strategy="click_start",
+                submit_selector=start_button.selector,
+                submit_text=(start_button.label or start_button.control.text or "")[:60],
+            )
+        else:
+            details.update(submit_strategy="none", submit_selector="", submit_text="")
+            details["submit_missing"] = "NO_SUBMIT_CONTROL"
+
+    if submit is not None:
+        note = "提交上传"
+        if details.get("appeared_after_select"):
+            note += "（文件选中后出现）"
+        elif details.get("submit_strategy") == "click_start":
+            note = "启动传输（未识别到独立提交控件，点一次启动按钮）"
         steps.append(
             OperationStep(
                 step=0,
                 action="click",
-                control_name=(submit.label or "提交上传")[:40],
+                control_name=(submit.label or submit.control.text or "提交上传")[:40],
                 selector=submit.selector,
                 selector_kind=submit.control.selector_kind,
                 frame=submit.frame,
                 expected=_submit_condition(candidates),
                 timeout_ms=30000,
-                note="提交上传" + ("（文件选中后出现）" if details.get("appeared_after_select") else ""),
+                note=note,
             )
         )
-
-    if submit is None:
-        # F-08-02：没找到可靠提交控件时按「选择即上传」继续，但必须留下标记，
-        # 不允许退回点标题/导航链接。
-        details["submit_missing"] = "NO_SUBMIT_CONTROL"
 
     link_box = _pick_link_box(candidates)
     if link_box is not None:

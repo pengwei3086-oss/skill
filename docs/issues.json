@@ -126,5 +126,37 @@
     "recommendation": "提交控件只接受 button / input[type=submit|button]，排除 header/nav/footer/h1-h3 区域内的链接，优先 form 内或邻近文件框；入口链接必须文案像 upload/send/share 才允许点击；都没有时按「选择即上传」并标 `NO_SUBMIT_CONTROL`，绝不点标题链接",
     "status": "fixed",
     "fixed_by": "T09 (2026-12-07)"
+  },
+  {
+    "id": "F17",
+    "priority": "P2",
+    "finding": "缺提交控件时「选择即上传」不成立（R3 实测 / F-08-03）：grosfichiers.com 选完文件后停在第 2 步等「Poursuivre」，wdho.ru 停在落地页等「Начать загрузку」；计划里只有 `submit_missing=NO_SUBMIT_CONTROL`，`extract_link` 干等 30/60s 后判 `LINK_NOT_FOUND`，站点本身没问题",
+    "recommendation": "`upload_file` 之后补一步有界启动点击：候选限 button/input[type=submit|button]/[role=button]，可见唯一未禁用，且在同一 form 或邻近文件框；文案命中 start/send/upload/transfer/poursuivre/démarrer/начать/загрузить/share 等才点；多处候选取「邻近文件框 + form 内 + 命中词数」最高者；点击后仍取不到链接照旧 `LINK_NOT_FOUND`",
+    "status": "fixed",
+    "fixed_by": "T10 (2026-12-07)"
+  },
+  {
+    "id": "F18",
+    "priority": "P3",
+    "finding": "规划期关键判断不落盘（R3 实测 / F-08-04）：`submit_missing`、`selector_stability` 只存在内存 `details` 与 `seq.note` 里，`run_summary.json` 的 `planning` 段和批次 item detail 都没有；R3 的记录是从「计划里有没有 click 步」反推的",
+    "recommendation": "统一 `planning_evidence()`：把 `submit_missing`/`submit_strategy`/`submit_selector`/`submit_text`/`selector_stability` 写进 `run_summary.json` 的 `planning` 段（plan 与 full 两种模式同源），批次 item detail 一并带上",
+    "status": "fixed",
+    "fixed_by": "T10 (2026-12-07)"
+  },
+  {
+    "id": "F19",
+    "priority": "P3",
+    "finding": "提交候选会选中同意/关闭按钮（R3 实测 / F-08-05）：largefile.com 的提交步骤点的是 `#rgpd_ok_btn`（文案 Continue），是 GDPR 弹窗按钮；这类控件在 `submit` 关键词里命中，且常与文件框同处一个容器，位置过滤挡不住",
+    "recommendation": "提交与启动候选统一排除 consent/agree/accept/cookie/gdpr/privacy/terms/cancel/close 类文案，并排除位于 `[role=dialog]`、`<dialog>` 与 cookie banner 容器内的按钮；观察侧新增 `in_dialog` 上下文标志",
+    "status": "fixed",
+    "fixed_by": "T10 (2026-12-07)"
+  },
+  {
+    "id": "F20",
+    "priority": "P3",
+    "finding": "导航超时偏紧导致慢站被误判 `page_error`（R3 实测 / F-08-06）：浏览器导航比 curl 慢 3–10 倍（wdho.ru curl 2.5s / 浏览器 12.6s），默认 12s 把 uploadf、wdho、swiftsend 全判成网络错误",
+    "recommendation": "不提高默认值，改为「超时/网络错误按 3 倍超时换页重试一次」，`nav_retry`/`nav_attempts` 记录在 `planning` 段；换页是必须的——同一个 page 上重发 goto 会立刻以 `net::ERR_ABORTED` 失败（本地实测）",
+    "status": "fixed",
+    "fixed_by": "T10 (2026-12-07)"
   }
 ]
