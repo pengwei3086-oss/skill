@@ -278,6 +278,26 @@ _EXCLUDE_PATH_WORDS = (
 
 _TRACKER_PARAMS = ("utm_", "gclid", "fbclid", "yclid", "mc_cid", "mc_eid")
 
+#: 营销/对比/功能页路径：同域、但不是分享落地页（F-07-01）。
+#: 命中这些片段时，只有「token / 文件名」这类分享特征出现在地址里才放行，
+#: 仅凭「最后一段像随机串」不算证据——``/en/compare/filemail`` 就是反例。
+_MARKETING_PATH_WORDS = (
+    "alternative",
+    "alternatives",
+    "compare",
+    "comparison",
+    "vs",
+    "feature",
+    "features",
+    "use-case",
+    "use-cases",
+    "solutions",
+    "integration",
+    "integrations",
+    "app",
+    "apps",
+)
+
 #: 候选分享链接的最低分。低于此分的多是导航链接（/partners、/features）。
 MIN_SHARE_SCORE = 6
 
@@ -405,7 +425,37 @@ def resolve_candidate(raw: str, base_url: str, *, source: str = "") -> str:
     return ""
 
 
-def _exclusion_reason(url: str, entry_url: str) -> str:
+def _is_marketing_path(path: str) -> bool:
+    """按路径分段判断是否为营销/对比页。
+
+    整段命中、或分段以 ``-word`` / ``word-`` 形式出现才算
+    （``/filemail-alternative`` 算，``/s/feature123`` 不算）。
+    """
+    for segment in (path or "").lower().strip("/").split("/"):
+        if not segment:
+            continue
+        for word in _MARKETING_PATH_WORDS:
+            if (
+                segment == word
+                or segment.endswith("-" + word)
+                or segment.startswith(word + "-")
+                or segment.endswith("_" + word)
+                or segment.startswith(word + "_")
+            ):
+                return True
+    return False
+
+
+def _has_share_evidence(url: str, *, token: str = "", filename: str = "") -> bool:
+    """地址里是否带「这条链接就是这个文件」的证据：测试文件 token 或文件名。"""
+    blob = (url or "").lower()
+    return bool(
+        (token and token.lower() in blob)
+        or (filename and filename.lower() in blob)
+    )
+
+
+def _exclusion_reason(url: str, entry_url: str, *, token: str = "", filename: str = "") -> str:
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https"):
         return "非 HTTP(S) 协议"
@@ -419,6 +469,10 @@ def _exclusion_reason(url: str, entry_url: str) -> str:
         return "首页地址"
     if any(word in path for word in _EXCLUDE_PATH_WORDS):
         return "帮助/条款/账号类页面"
+    # F-07-01：/en/compare/filemail、/filemail-alternative 这类营销页会被当成分享页，
+    # 进而把站点误判成「需要付费」。除非地址里真的带 token/文件名，否则直接排除。
+    if _is_marketing_path(path) and not _has_share_evidence(url, token=token, filename=filename):
+        return "营销/对比类页面，不是分享页"
     if any(key in (parts.query or "").lower() for key in _TRACKER_PARAMS):
         return "带跟踪参数"
     return ""
@@ -429,6 +483,9 @@ def _strong_signal(url: str, *, token: str, filename: str, source: str) -> bool:
     parts = urlsplit(url)
     path = parts.path or ""
     blob = f"{url} {path}".lower()
+    if _is_marketing_path(path) and not _has_share_evidence(url, token=token, filename=filename):
+        # 营销页即使最后一段像随机串（/compare/filemail）也不算强证据。
+        return False
     if token and token.lower() in blob:
         return True
     if filename and filename.lower() in blob:
@@ -483,6 +540,9 @@ def _score_candidate(url: str, *, page_url: str, token: str, filename: str, sour
     if "upload" in path:
         score -= 3
         reasons.append("路径像上传页本身")
+    if _is_marketing_path(path):
+        score -= 4
+        reasons.append("路径像营销/对比页")
     if score <= 0:
         score = 1
         reasons.append("仅作为弱候选")
@@ -521,7 +581,7 @@ def extract_share_links(
     rejected: list[dict] = []
 
     def consider(url: str, *, raw: str, source: str, origin: str) -> None:
-        reason = _exclusion_reason(url, entry_url)
+        reason = _exclusion_reason(url, entry_url, token=token, filename=filename)
         if reason:
             rejected.append({"raw": raw, "resolved": url, "source": source, "reason": reason})
             return
@@ -593,7 +653,9 @@ def extract_share_link(
                 value = ""
             if value:
                 resolved = resolve_candidate(value, session.page.url, source="readonly_input")
-                if resolved and not _exclusion_reason(resolved, entry_url):
+                if resolved and not _exclusion_reason(
+                    resolved, entry_url, token=token, filename=filename
+                ):
                     score, reasons = _score_candidate(
                         resolved,
                         page_url=session.page.url,
@@ -2018,17 +2080,22 @@ def train_upload(
                 "payment_required": "PAYMENT_REQUIRED",
             }[final_policy]
 
+        # F-07-01：未通过分享页校验的候选链接只作失败留证，不写进 artifacts.share_url。
+        # 否则 latest_* / 回放挑选会把营销页（/en/compare/xxx）当成可用分享链接。
+        artifact_note = (
+            "分享页可达但需账号" if blocked_code == "AUTH_REQUIRED"
+            else "P2P 流程，发送方需在线" if final_policy == "p2p_sender_online"
+            else "匿名托管，待 Step6 下载校验" if verified
+            else "分享链接已提取但未在页面上确认文件"
+        )
+        if not verified and link.url:
+            artifact_note = f"{artifact_note}；候选链接未通过校验，未写入 share_url：{link.url}"
         artifact_id = _save_artifact(
             store, run_id, service_id, tf,
-            share_url=link.url,
-            file_url=verification.get("download_entry", ""),
+            share_url=link.url if verified else "",
+            file_url=verification.get("download_entry", "") if verified else "",
             policy=final_policy,
-            note=(
-                "分享页可达但需账号" if blocked_code == "AUTH_REQUIRED"
-                else "P2P 流程，发送方需在线" if final_policy == "p2p_sender_online"
-                else "匿名托管，待 Step6 下载校验" if verified
-                else "分享链接已提取但未在页面上确认文件"
-            ),
+            note=artifact_note,
         )
         result["artifact_id"] = artifact_id
         variables["ARTIFACT_ID"] = artifact_id

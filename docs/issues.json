@@ -102,5 +102,13 @@
     "recommendation": "头部读取用 open/read(512)，大文件采用受限流式读取；增加文件大小与可用空间限制，声明当前默认仅小探针实测",
     "status": "fixed",
     "fixed_by": "T06 (2026-12-06)"
+  },
+  {
+    "id": "F14",
+    "priority": "P3",
+    "finding": "分享链接误提取（R2-2 实测 / F-07-01）：同域营销/对比页（`/en/compare/filemail`、`/filemail-alternative`）被当成分享页；未通过校验的候选链接仍写入 `artifacts.share_url`，污染 `latest_*` 与回放挑选；swiftsend.io 因此被判成 `payment_required`",
+    "recommendation": "营销路径按路径分段排除（仅当地址含测试 token/文件名才放行）；`share_verified=false` 时 `share_url` 置空、候选只留 note 与观察记录；`latest_artifact` 过滤需要账号/验证码/付费的记录；补 6 项正反例",
+    "status": "fixed",
+    "fixed_by": "T08 (2026-12-07)"
   }
 ]

@@ -1063,10 +1063,14 @@ def get_artifact(artifact_id: str) -> Optional[dict]:
 
 
 def latest_artifact(service_id: str, modes: Optional[tuple[str, ...]] = None) -> Optional[dict]:
-    """取该服务最近一次带分享链接的测试文件记录。
+    """取该服务最近一次**可用**的测试文件记录。
 
     ``modes`` 可按运行模式过滤（如只看 ``("upload",)`` 得到训练基线，
     或只看 ``("replay_upload",)`` 得到最近一次回放产物）。
+
+    F-07-01：不可用记录一律不返回——
+    ① 没有分享链接（未校验通过的候选链接不会写入 share_url）；
+    ② 分享页判定为需账号/验证码/付费（这类链接不能用于回放或对比）。
     """
     conn = connect()
     try:
@@ -1074,6 +1078,8 @@ def latest_artifact(service_id: str, modes: Optional[tuple[str, ...]] = None) ->
             "SELECT a.* FROM artifacts a"
             " LEFT JOIN runs r ON r.run_id = a.run_id"
             " WHERE a.service_id=? AND COALESCE(a.share_url, '')<>''"
+            " AND COALESCE(a.storage_policy, '') NOT IN"
+            " ('requires_auth', 'captcha_required', 'payment_required')"
         )
         params: list[Any] = [service_id]
         if modes:
