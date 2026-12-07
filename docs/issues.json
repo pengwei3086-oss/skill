@@ -110,5 +110,21 @@
     "recommendation": "营销路径按路径分段排除（仅当地址含测试 token/文件名才放行）；`share_verified=false` 时 `share_url` 置空、候选只留 note 与观察记录；`latest_artifact` 过滤需要账号/验证码/付费的记录；补 6 项正反例",
     "status": "fixed",
     "fixed_by": "T08 (2026-12-07)"
+  },
+  {
+    "id": "F15",
+    "priority": "P3",
+    "finding": "规则规划器把随机生成的元素 id 当 CSS 选择器（R2-2 实测 / F-08-01）：grosfichiers.com 的 file input 为 `#html5_1k97…`，两次加载 id 不同，计划里写着选择器到了执行期必然 `LOCATOR_NOT_FOUND`",
+    "recommendation": "id 先做稳定性判定（`html5_*`、`:r*`、框架前缀、纯哈希、长数字串、长随机串一律不用），优先 name/aria-label/type/placeholder + 同父同类 nth-of-type；多文件框优先带 name 的那个；规划期对最终 selector 做「当前唯一 + 二次加载一致」校验并记录",
+    "status": "fixed",
+    "fixed_by": "T09 (2026-12-07)"
+  },
+  {
+    "id": "F16",
+    "priority": "P3",
+    "finding": "规则规划器把页头/标题里的 `<a>` 当成上传入口或提交控件（R2-2 实测 / F-08-02）：uploadf.com 的计划首步点是 `html > body > div > h1 > a`，点击后页面被带到别处，后续 `#fileInput` 定位失败",
+    "recommendation": "提交控件只接受 button / input[type=submit|button]，排除 header/nav/footer/h1-h3 区域内的链接，优先 form 内或邻近文件框；入口链接必须文案像 upload/send/share 才允许点击；都没有时按「选择即上传」并标 `NO_SUBMIT_CONTROL`，绝不点标题链接",
+    "status": "fixed",
+    "fixed_by": "T09 (2026-12-07)"
   }
 ]

@@ -203,10 +203,22 @@ function sbNth(node) {
   if (same.length <= 1) return '';
   return ':nth-of-type(' + (same.indexOf(node) + 1) + ')';
 }
+function sbLooksRandom(id) {
+  // F-08-01：判断 id 是否由框架/浏览器随机生成，跨加载不稳定，不能当选择器。
+  if (!id) return true;
+  if (/^html5_/i.test(id)) return true;                 // Blink 生成（WebKit 上传控件）
+  if (/^:r[0-9a-z]*:$/i.test(id)) return true;          // React useId
+  if (/^(radix|headlessui|mui|react|ember|ext-gen|gwt-|yui_|j_id)/i.test(id)) return true;
+  if (/^[0-9a-f]{8,}$/i.test(id)) return true;          // 纯哈希
+  if (/\d{6,}/.test(id)) return true;                   // 长数字串（时间戳/自增）
+  if (id.length >= 18 && /[a-z]/i.test(id) && /\d/.test(id)) return true; // 前缀+长随机
+  return false;
+}
 function sbPath(root, el) {
   const tag = el.tagName.toLowerCase();
   const candidates = [];
-  if (el.id) candidates.push('#' + sbEsc(el.id));
+  // 稳定 id（语义化、短、跨加载不变）优先；随机 id 一律跳过，改用下面更强的属性兜底。
+  if (el.id && !sbLooksRandom(el.id)) candidates.push('#' + sbEsc(el.id));
   ['data-testid', 'data-test', 'data-qa'].forEach(function (a) {
     const v = el.getAttribute && el.getAttribute(a);
     if (v) candidates.push(sbAttr(tag, a, v));
@@ -215,6 +227,8 @@ function sbPath(root, el) {
   if (name) candidates.push(sbAttr(tag, 'name', name));
   const aria = el.getAttribute && el.getAttribute('aria-label');
   if (aria) candidates.push(sbAttr(tag, 'aria-label', aria));
+  const ty = el.getAttribute && el.getAttribute('type');
+  if (ty) candidates.push(sbAttr(tag, 'type', ty));
   const ph = el.getAttribute && el.getAttribute('placeholder');
   if (ph) candidates.push(sbAttr(tag, 'placeholder', ph));
   for (let i = 0; i < candidates.length; i++) {
@@ -225,7 +239,8 @@ function sbPath(root, el) {
   let node = el;
   let guard = 0;
   while (node && node.nodeType === 1 && guard++ < 15) {
-    if (node !== el && node.id && sbCount(root, '#' + sbEsc(node.id)) === 1) {
+    if (node !== el && node.id && !sbLooksRandom(node.id)
+        && sbCount(root, '#' + sbEsc(node.id)) === 1) {
       parts.unshift('#' + sbEsc(node.id));
       return parts.join(' > ');
     }
@@ -256,6 +271,29 @@ function sbVisible(el) {
   if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
   const rect = el.getBoundingClientRect();
   return rect.width > 0 && rect.height > 0;
+}
+function sbRegion(el) {
+  // F-08-02：页头/导航/页脚/大标题里的 <a> 是导航，不是提交控件。
+  let node = el;
+  let guard = 0;
+  while (node && node.nodeType === 1 && guard++ < 12) {
+    const t = node.tagName.toLowerCase();
+    if (t === 'header' || t === 'nav' || t === 'footer' || t === 'aside') return 'chrome';
+    if (t === 'h1' || t === 'h2' || t === 'h3') return 'heading';
+    node = node.parentElement;
+  }
+  return '';
+}
+function sbNearFile(el) {
+  // 提交控件通常在同一个 form 里，或与文件框同级/邻级。
+  try {
+    const form = el.closest && el.closest('form');
+    if (form && form.querySelector('input[type=file]')) return true;
+    if (el.parentElement && el.parentElement.querySelector('input[type=file]')) return true;
+    const parent = el.parentElement;
+    if (parent && parent.parentElement && parent.parentElement.querySelector('input[type=file]')) return true;
+    return false;
+  } catch (e) { return false; }
 }
 function sbDescribe(el, root, shadowHost) {
   const tag = el.tagName.toLowerCase();
@@ -294,6 +332,9 @@ function sbDescribe(el, root, shadowHost) {
     match_count: count,
     in_shadow: !!shadowHost,
     href: el.getAttribute('href') || '',
+    region: sbRegion(el),
+    in_form: !!(el.closest && el.closest('form')),
+    near_file: sbNearFile(el),
     tag_index: 0
   };
 }
@@ -1085,7 +1126,13 @@ def _to_control(raw: dict) -> ControlInfo:
         value=raw.get("value", ""),
         unique=bool(raw.get("unique", True)),
         match_count=int(raw.get("match_count", 0) or 0),
-        extra={"href": raw.get("href", ""), "in_shadow": raw.get("in_shadow", False)},
+        extra={
+            "href": raw.get("href", ""),
+            "in_shadow": raw.get("in_shadow", False),
+            "region": raw.get("region", ""),
+            "in_form": bool(raw.get("in_form", False)),
+            "near_file": bool(raw.get("near_file", False)),
+        },
     )
 
 

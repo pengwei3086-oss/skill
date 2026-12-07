@@ -212,6 +212,17 @@ def _submit_condition(candidates: CandidateSet) -> Condition:
     return Condition("url_changed", timeout_ms=30000, optional=True)
 
 
+#: F-08-02：入口链接的文案必须像「上传/发送/分享」，否则视为导航链接
+_ENTRY_ACTION_WORDS = (
+    "upload", "send", "share", "transfer", "file", "drop", "browse",
+    "上传", "分享", "发送", "傳送", "檔案", "文件",
+    "загруз", "передать", "отправить", "файл",
+    "envoy", "partag", "télécharg", "telecharg", "fichier",
+    "cargar", "compartir", "enviar", "archivo",
+    "yükle", "gönder", "datei", "hochladen",
+    "اختر", "ارفع", "مشاركة",
+)
+
 #: 这些文案的控件是「打开文件选择框」，不是提交按钮，不能当提交步骤
 _FILE_PICKER_WORDS = (
     "select file", "choose file", "browse", "add file",
@@ -226,12 +237,22 @@ def _is_file_picker(text: str) -> bool:
     return any(word in lowered for word in _FILE_PICKER_WORDS)
 
 
+def _in_chrome(candidate) -> str:
+    """F-08-02：控件是否位于页头/导航/页脚/大标题区域（这些位置的 <a> 是导航）。"""
+    return str(candidate.control.extra.get("region") or "")
+
+
 def _pick_submit(candidates: CandidateSet):
     """挑提交按钮。
 
     只接受 button / input[type=submit|button]：``<a>`` 多半是导航或营销链接，
     「选择文件」这类按钮只是打开文件选择框，点它等于重新选文件，都不是提交。
+
+    F-08-02 追加：页头/导航/页脚/标题区里的控件一律不认；优先「在同一 form 内
+    或挨着文件框」的控件。既不在 form 内也不挨着文件框时，只有在**没有别的候选**
+    的情况下才降级接受（很多站点把按钮放在 <form> 外的兄弟节点里）。
     """
+    pool = []
     for candidate in candidates.candidates:
         control = candidate.control
         if not control.visible or not control.unique:
@@ -242,8 +263,15 @@ def _pick_submit(candidates: CandidateSet):
             continue
         if _is_file_picker(candidate.label):
             continue
-        return candidate
-    return None
+        if _in_chrome(candidate):
+            continue
+        pool.append(candidate)
+    if not pool:
+        return None
+    for candidate in pool:
+        if candidate.control.extra.get("in_form") or candidate.control.extra.get("near_file"):
+            return candidate
+    return pool[0] if len(pool) == 1 else None
 
 
 def _pick_link_box(candidates: CandidateSet):
@@ -265,6 +293,12 @@ def _pick_entry_link(candidates: CandidateSet, site_url: str):
             continue
         target_host = urlsplit(href).hostname
         if href.startswith("http") and target_host and host and target_host != host:
+            continue
+        # F-08-02：标题/页头/导航里的链接不是上传入口，点了只会把页面带到别处
+        if _in_chrome(candidate):
+            continue
+        text = f"{candidate.label} {candidate.control.text}".lower()
+        if not any(word in text for word in _ENTRY_ACTION_WORDS):
             continue
         pool.append(candidate)
     if not pool:
@@ -342,7 +376,12 @@ def _rule_upload_steps(
     explore: bool = False,
 ) -> tuple[list[OperationStep], str, dict]:
     """在「已经打开的上传页」上生成步骤（不含 navigate）。"""
-    file_input = next((c for c in candidates.file_inputs() if c.control.unique), None)
+    # F-08-01：多个文件框时优先选带 name/aria 的那个——它的 selector 跨加载稳定，
+    # 而「第一个文件框」很可能只有随机 id，只能靠 nth-of-type 兜底。
+    unique_inputs = [c for c in candidates.file_inputs() if c.control.unique]
+    file_input = next(
+        (c for c in unique_inputs if (c.control.name or c.control.aria_label)), None
+    ) or (unique_inputs[0] if unique_inputs else None)
     if file_input is None:
         return [], "NO_UPLOAD_ENTRY", {}
 
@@ -396,6 +435,11 @@ def _rule_upload_steps(
                 note="提交上传" + ("（文件选中后出现）" if details.get("appeared_after_select") else ""),
             )
         )
+
+    if submit is None:
+        # F-08-02：没找到可靠提交控件时按「选择即上传」继续，但必须留下标记，
+        # 不允许退回点标题/导航链接。
+        details["submit_missing"] = "NO_SUBMIT_CONTROL"
 
     link_box = _pick_link_box(candidates)
     if link_box is not None:
@@ -610,6 +654,45 @@ def _assemble(
     return seq
 
 
+def _verify_selector_stability(session, seq, page_url: str) -> dict:
+    """F-08-01：规划期校验 selector 的「当前唯一性 + 二次加载一致性」。
+
+    做法：先在当前 DOM 记一遍每个 selector 的命中数，再重新加载同一页面记第二遍；
+    当前唯一（=1）但重载后不再是 1 的，记为不稳定。**只记录，不改写计划**——
+    真正的兜底在 ``sbPath``：随机 id 已经不会被选成 selector。
+    """
+    if session is None or not page_url:
+        return {}
+    pairs = [
+        (step.step, step.selector, step.frame)
+        for step in seq.steps
+        if step.selector and step.action not in ("extract_link",)
+    ]
+    if not pairs:
+        return {}
+    before = {}
+    for _, selector, frame in pairs:
+        before[selector] = session.locator_count(selector, frame)
+    try:
+        session.goto(page_url)
+        session.observe(settle=True)
+    except Exception as exc:  # noqa: BLE001
+        return {"reloaded": False, "error": f"{type(exc).__name__}: {exc}"}
+    after = {selector: session.locator_count(selector, frame) for _, selector, frame in pairs}
+    unstable = [
+        {"step": step, "selector": selector, "before": before.get(selector), "after": after.get(selector)}
+        for step, selector, _ in pairs
+        if before.get(selector) == 1 and after.get(selector) != 1
+    ]
+    return {
+        "reloaded": True,
+        "page_url": page_url,
+        "checked": len(pairs),
+        "unique_now": sum(1 for value in before.values() if value == 1),
+        "unstable": unstable,
+    }
+
+
 def plan_upload(
     *,
     site_url: str,
@@ -703,7 +786,14 @@ def plan_upload(
         outcome.skip_reason = "RULE_PLAN_INVALID"
         return outcome
 
-    seq.note = "；".join(filter(None, [outcome.llm_error and f"LLM 未采用: {outcome.llm_error}"]))
+    stability = _verify_selector_stability(session, seq, final_snapshot.url)
+    if stability:
+        outcome.details["selector_stability"] = stability
+        if stability.get("unstable"):
+            unstable = ", ".join(item["selector"] for item in stability["unstable"][:3])
+            seq.note = f"selector 二次加载不一致: {unstable}"
+
+    seq.note = "；".join(filter(None, [seq.note, outcome.llm_error and f"LLM 未采用: {outcome.llm_error}"]))
     outcome.seq = seq
     return outcome
 
