@@ -75,6 +75,17 @@ FIXTURES = {
   <div role="dialog" aria-label="notice"><p>Read this</p><button>Continue</button></div>
 </div>
 </body></html>""",
+    # 5) T13c：法语 GDPR 横幅——文案只有「Continue」，唯一的同意信号在 id 里
+    #    （R6 批 2：largefile 的提交步骤就是这么点到 #rgpd_ok_btn 的）
+    "/rgpd-continue.html": """<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<title>RGPD</title></head><body>
+<h1>Envoyer un fichier</h1>
+<div class="upload-box">
+  <input type="file" name="f">
+  <div id="rgpd_banner"><p>Ce site utilise des cookies.</p>
+    <button id="rgpd_ok_btn">Continue</button></div>
+</div>
+</body></html>""",
     "/empty.html": """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <title>Empty</title></head><body><p>ok</p></body></html>""",
 }
@@ -225,6 +236,58 @@ def case_dialog_continue_not_clicked(manager, base) -> str:
     return "对话框里的「Continue」没被当成提交"
 
 
+def case_rgpd_consent_not_submit(manager, base) -> str:
+    """T13c：`#rgpd_ok_btn` + 「Continue」不能是 submit，也不能是 start。
+
+    这是 R6 批 2 的真实形态：文案「Continue」命中 submit 关键词，横幅是普通 div
+    （不是 `<dialog>`，也没有 cookie/consent 字样），唯一的同意信号在 id 的 `rgpd` 里。
+    两个层面都要拦：JS 侧 `sbInDialog` 认出 rgpd（→ in_dialog），Python 侧
+    `_is_consent` 把 id/name 一起比对（哪怕 in_dialog 漏了也拦得住）。
+    """
+    from training.analyzer import _pick_start_button, _pick_submit
+    from training.browser import ControlInfo, PageSnapshot
+    from training.plan_validator import CandidateSet
+
+    # ---- 1) 真实页面：JS 侧要认出 rgpd ----
+    url = base + "/rgpd-continue.html"
+    session = manager.open(url)
+    try:
+        snapshot = session.observe(settle=True)
+        rgpd = [c for c in snapshot.controls if "rgpd" in (c.id or "")]
+        assert rgpd, "页面里没采到 rgpd 按钮"
+        assert rgpd[0].extra.get("in_dialog") is True, \
+            f"sbInDialog 没认出 rgpd（正则漏了）：{rgpd[0].extra.get('in_dialog')}"
+        candidates = CandidateSet.from_snapshot(snapshot)
+        button = candidates.by_selector(rgpd[0].selector)
+        assert button is not None and "submit" in button.roles, \
+            f"用例失效：rgpd 按钮没有被分到 submit 角色 {getattr(button, 'roles', None)}"
+        assert _pick_submit(candidates) is None, "rgpd 按钮被选为 submit"
+        files = candidates.file_inputs()
+        assert files, "页面里有文件框，用例失效"
+        assert _pick_start_button(candidates, file_input=files[0].control) is None, \
+            "rgpd 按钮被选为 start"
+    finally:
+        session.close()
+
+    # ---- 2) 兜底：就算 in_dialog 为假（旧快照/正则没命中），id 也要能拦住 ----
+    stale = ControlInfo(
+        tag="button", control_type="button", selector="#rgpd_ok_btn", id="rgpd_ok_btn",
+        text="Continue", unique=True, extra={"near_file": True, "in_dialog": False},
+    )
+    stale_set = CandidateSet.from_snapshot(
+        PageSnapshot(url=url, title="RGPD", controls=[stale])
+    )
+    assert _pick_submit(stale_set) is None, "in_dialog 为假时 rgpd 按钮仍被选为 submit"
+
+    # ---- 3) 整条计划：不许出现点击 ----
+    outcome = _plan(manager, base, "/rgpd-continue.html")
+    clicks = _clicks(outcome)
+    assert not clicks, f"点到了 GDPR 同意按钮: {[c.selector for c in clicks]}"
+    assert outcome.details.get("submit_missing") == "NO_SUBMIT_CONTROL", outcome.details
+    assert outcome.details.get("submit_strategy") == "none", outcome.details
+    return "rgpd 同意按钮（文案 Continue、无 dialog）→ in_dialog 命中 + id 兜底 + 计划无点击"
+
+
 def case_nav_retry_once(manager, base) -> str:
     assert CONFIG["nav_timeout_ms"] == 12000, f"默认导航超时被改动: {CONFIG['nav_timeout_ms']}"
     assert _should_retry_nav("TimeoutError: Page.goto: Timeout 300ms exceeded."), "超时未判为可重试"
@@ -254,6 +317,8 @@ def main() -> int:
         check("F-08-04 run_summary 带 submit 字段",
               lambda: case_run_summary_has_submit_fields(manager, base))
         check("F-08-05 对话框按钮不点", lambda: case_dialog_continue_not_clicked(manager, base))
+        check("T13c rgpd 同意按钮不进 submit/start",
+              lambda: case_rgpd_consent_not_submit(manager, base))
         check("F-08-06 导航超时重试一次", lambda: case_nav_retry_once(manager, base))
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)

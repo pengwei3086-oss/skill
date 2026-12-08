@@ -307,7 +307,8 @@ function sbInDialog(el) {
     if (t !== 'body' && t !== 'html') {
       const cls = (typeof node.className === 'string') ? node.className : '';
       const blob = ((node.id || '') + ' ' + cls + ' ' + (node.getAttribute && node.getAttribute('aria-label') || '')).toLowerCase();
-      if (/cookie|consent|gdpr/.test(blob)) return true;
+      // T13c：法语 GDPR 缩写 `rgpd`（largefile 的 `#rgpd_ok_btn`）之前漏在这里。
+      if (/cookie|consent|consentement|gdpr|rgpd/.test(blob)) return true;
     }
     node = node.parentElement;
   }
@@ -392,7 +393,7 @@ _COLLECT_JS = "() => {" + _JS_PATH_FN + _COLLECT_BODY + r"""
   walk(document, null);
 
   // Cookie / 隐私浮层
-  const cookieWords = ['cookie', 'consent', 'gdpr', 'privacy', 'banner', 'notice'];
+  const cookieWords = ['cookie', 'consent', 'consentement', 'gdpr', 'rgpd', 'privacy', 'banner', 'notice'];
   const acceptWords = ['accept', 'agree', 'allow', 'got it', 'ok', '同意', '接受', '允许', '我知道了', '确认',
                        'akzeptieren', 'aceptar', 'принять', 'accepter', 'accetta'];
   const popups = [];

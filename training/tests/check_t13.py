@@ -11,7 +11,9 @@
    批次目录；都取不到留空并在 JSON `note` 里标 `evidence_missing=true`；
    任何情况下都只能是相对路径；
 5. **probe_error 拆分**（T13b）：`selector_stability.unstable` 里 `after == -1`
-   的记录不算不稳定，单独进 `probe_error`。
+   的记录不算不稳定，单独进 `probe_error`；
+6. **row = 台账序号**（T13c）：CSV 的 `row` 是 `source_row - 1`（xlsx 第 1 行是表头），
+   JSON 里同时留 `source_row`；全量 156 行时额外断言序号连续 1..156。
 
 全部本地：临时目录里造样例 json，子进程调用导出脚本，不联网、不读生产数据。
 
@@ -126,7 +128,12 @@ def case_basic_export() -> str:
         assert payload["sites"][0]["version"] == 2, payload["sites"][0]
         assert payload["sites"][0]["evidence"].startswith("runs/"), payload["sites"][0]
         assert payload["sites"][0]["exit_ip"] == "2400:6000:281:3f66::1"
-        return f"CSV {len(lines) - 1} 行、无 BOM、列序正确；JSON head={HEAD[:7]}、counts={payload['counts']}"
+        # T13c：CSV 的 row 是序号（source_row - 1），JSON 两列都留
+        assert [site["row"] for site in payload["sites"]] == [1, 2], payload["sites"]
+        assert [site["source_row"] for site in payload["sites"]] == [2, 3], payload["sites"]
+        first_row = lines[1].split(",")
+        assert first_row[0] == "1", lines[1]
+        return f"CSV {len(lines) - 1} 行、无 BOM、列序正确；row=序号(1,2)、JSON 留 source_row；head={HEAD[:7]}"
 
 
 def case_level_matrix() -> str:
@@ -363,6 +370,35 @@ def case_probe_error_split() -> str:
     return "after=-1 不进 unstable，单独进 probe_error（含旧数据兼容）"
 
 
+def case_full_run_seq() -> str:
+    """全量 156 行：序号必须正好 1..156；整体错位一格要被拦下。"""
+    with tempfile.TemporaryDirectory(prefix="t13-full-") as tmp:
+        root = Path(tmp)
+        items = [_item(row, f"s{row}.test", "planned", upload={"steps": 1, "version": 1})
+                 for row in range(2, 158)]
+        checkpoint, _ = _write_sample(root, items, None)
+        out = root / "out"
+        code, log = _run(["--checkpoint", str(checkpoint), "--out-dir", str(out)])
+        assert code == 0, log
+        lines = _read_csv(out / "eval.csv")
+        seqs = [int(line.split(",")[0]) for line in lines[1:]]
+        assert len(seqs) == 156, len(seqs)
+        assert seqs == list(range(1, 157)), (seqs[:5], seqs[-5:])
+
+    with tempfile.TemporaryDirectory(prefix="t13-shift-") as tmp:
+        root = Path(tmp)
+        # 156 行但整体 +1：行数对、序号错位，正是切片文件会造成的形态
+        items = [_item(row, f"s{row}.test", "planned", upload={"steps": 1, "version": 1})
+                 for row in range(3, 159)]
+        checkpoint, _ = _write_sample(root, items, None)
+        out = root / "out"
+        code, log = _run(["--checkpoint", str(checkpoint), "--out-dir", str(out)])
+        assert code == 3, (code, log)
+        assert "序号" in log and "缺号" in log, log
+        assert not (out / "eval.csv").exists(), "序号错位却写了 CSV"
+    return "156 行 → 序号 1..156 连续；整体错位一格（2..157）→ exit 3，不落盘"
+
+
 def main() -> int:
     print(f"[导出脚本] {SCRIPT}")
     check("T13 基本导出（列序/无 BOM/JSON）", case_basic_export)
@@ -377,6 +413,7 @@ def main() -> int:
     check("T13b evidence 回退到批次目录", case_evidence_batch_fallback)
     check("T13b evidence 缺失 → note 标记", case_evidence_missing)
     check("T13b after=-1 → probe_error", case_probe_error_split)
+    check("T13c row=序号，全量断言 1..156", case_full_run_seq)
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)
     print(f"\n[结果] {passed}/{total} 通过")

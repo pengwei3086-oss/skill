@@ -9,8 +9,10 @@
 
 输出（写到 ``--out-dir``，默认与 checkpoint 同目录）：
 
-- ``eval.csv``：固定列序、**UTF-8 无 BOM**，一行一站；
-- ``eval.json``：批次元信息 + ``sites`` 数组 + ``counts``（按 level 计数）。
+- ``eval.csv``：固定列序、**UTF-8 无 BOM**，一行一站；``row`` 是**台账序号**
+  （= checkpoint 的 ``source_row - 1``，T13c）；
+- ``eval.json``：批次元信息 + ``sites`` 数组 + ``counts``（按 level 计数）；
+  ``sites[]`` 同时保留 ``row``（序号）与 ``source_row``（xlsx 物理行号）。
 
 为什么要有这个脚本：协议 §3 定的 10 个字段散在 checkpoint 的 ``detail`` 和
 run_summary 的 ``results`` 里，手抄一遍必然出现口径漂移。导出只做**搬运与枚举校验**，
@@ -48,10 +50,16 @@ import sys
 from pathlib import Path
 
 #: 协议 §3 的固定列序，不要改顺序（下游按位置解析）
+#: T13c：`row` 不再是 xlsx 物理行号，而是**台账序号**（= ``source_row - 1``）。
+#: 原因：清单第 1 行是表头，物理行号恒比序号大 1，按物理行号做 156 汇总会整体错位；
+#: 切片文件（rows21_40.xlsx）更会把序号重编成 1..N。列名保持不变，语义写在协议 §3。
 COLUMNS = (
     "row", "url", "level", "sequence_id", "version",
     "status", "reason", "evidence", "date", "exit_ip",
 )
+
+#: 全量台账的数据行数（协议 §1）。行数等于这个值时，额外断言序号必须是 1..156。
+FULL_ROWS = 156
 
 LEVELS = ("L0", "L1", "L2", "L2+", "L3-T", "L3-F", "L3-D", "BLOCKED", "P2P", "ENV", "TOOL")
 
@@ -315,8 +323,18 @@ def build_rows(
         evidence, evidence_missing = _short_evidence(
             result, item, run_dir, run_rel, output_root
         )
+        source_row = int(item.get("source_row") or 0)
+        if source_row < 2:
+            # 没有物理行号就没法换算成台账序号，宁可失败也不写 0 混进汇总
+            problems.append(
+                f"source_row 缺失或非法：{item.get('domain') or item.get('entry_url')} → {source_row}"
+            )
+            seq = 0
+        else:
+            seq = source_row - 1
         rows.append({
-            "row": int(item.get("source_row") or 0),
+            "row": seq,
+            "_source_row": source_row,
             "url": str(item.get("entry_url") or ""),
             "level": _derive_level(item, result, batch_mode),
             "sequence_id": sequence_id,
@@ -336,7 +354,7 @@ def build_rows(
     seen: dict[int, str] = {}
     for row in rows:
         if row["row"] in seen:
-            problems.append(f"row {row['row']} 重复：{seen[row['row']]} 与 {row['url']}")
+            problems.append(f"row {row['row']}（序号）重复：{seen[row['row']]} 与 {row['url']}")
         else:
             seen[row["row"]] = row["url"]
     for row in rows:
@@ -375,6 +393,8 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
         "sites": [
             {
                 **{column: row[column] for column in COLUMNS},
+                # T13c：CSV 的 row 是序号，物理行号留在 JSON 里，方便回查 xlsx
+                "source_row": row["_source_row"],
                 "note": "evidence_missing=true" if row.get("_evidence_missing") else "",
             }
             for row in rows
@@ -389,7 +409,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint", required=True, help="batch_checkpoint.json")
     parser.add_argument("--run-summary", action="append", default=[], help="run_summary.json / 目录，可多次")
     parser.add_argument("--out-dir", default="", help="输出目录，默认与 checkpoint 同目录")
-    parser.add_argument("--expect-rows", type=int, default=156, help="行数断言，0 表示不校验（默认 156）")
+    parser.add_argument("--expect-rows", type=int, default=156,
+                        help="行数断言，0 表示不校验（默认 156；等于 156 时额外断言序号 1..156）")
     parser.add_argument("--baseline", default="B4", help="基线代号（默认 B4）")
     parser.add_argument("--head", default="", help="本批实际 HEAD，默认取 checkpoint.head")
     parser.add_argument("--exit-ip", default="", help="本批出口 IP（写在每行末尾）")
@@ -431,6 +452,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.expect_rows and len(rows) != args.expect_rows:
         print(f"[失败] 行数断言失败：期望 {args.expect_rows}，实际 {len(rows)}")
         return 3
+
+    # T13c：全量模式（156 行）额外断言序号是 1..156 连续——行数对但序号错位，
+    # 恰恰是切片/重编号最容易留到下游的问题，光看行数发现不了。
+    if args.expect_rows == FULL_ROWS:
+        seqs = [row["row"] for row in rows]
+        if seqs != list(range(1, FULL_ROWS + 1)):
+            missing = sorted(set(range(1, FULL_ROWS + 1)) - set(seqs))
+            duplicated = sorted({s for s in seqs if seqs.count(s) > 1})
+            print(f"[失败] 全量序号断言失败：应为 1..{FULL_ROWS}；"
+                  f"缺号 {missing[:10]}；重复 {duplicated[:10]}")
+            return 3
 
     out_dir = Path(args.out_dir) if args.out_dir else checkpoint_path.parent
     written = write_outputs(rows, checkpoint, args, out_dir)

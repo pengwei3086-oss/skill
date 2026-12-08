@@ -304,8 +304,11 @@ _START_WORDS = (
 )
 
 #: F-08-05：同意/关闭类文案——点了要么改隐私设置、要么把页面关掉，绝不能当提交
+#: T13c：补法语 GDPR 缩写 `rgpd`（largefile 的 `#rgpd_ok_btn` 文案只有「Continue」，
+#: 全靠 id/祖先里的 rgpd 才能识别；文案侧同步收一份，防止 id 被换掉后再次漏判）。
 _CONSENT_WORDS = (
-    "consent", "agree", "accept", "cookie", "gdpr", "privacy", "terms",
+    "consent", "consentement", "agree", "accept", "cookie", "gdpr", "rgpd",
+    "privacy", "terms",
     "cancel", "close", "dismiss", "reject", "decline", "refuse", "deny", "later",
     "同意", "接受", "拒绝", "取消", "关闭", "稍后",
     "accepter", "refuser", "fermer", "annuler",
@@ -318,6 +321,25 @@ _CONSENT_WORDS = (
 def _in_chrome(candidate) -> str:
     """F-08-02：控件是否位于页头/导航/页脚/大标题区域（这些位置的 <a> 是导航）。"""
     return str(candidate.control.extra.get("region") or "")
+
+
+def _consent_text(candidate) -> str:
+    """F-08-05 / T13c：判断「同意类控件」时要比对的全部文本。
+
+    文案之外必须带 ``id`` / ``name``：largefile 的 GDPR 按钮文案只有「Continue」，
+    唯一的同意信号是 ``id=rgpd_ok_btn``。只看文案就必然把它当提交按钮
+    （R3 的计划里就是这么点错的）。
+    """
+    control = candidate.control
+    return " ".join(
+        part for part in (candidate.label, control.text, control.aria_label,
+                          control.id, control.name)
+        if part
+    ).lower()
+
+
+def _is_consent(candidate) -> bool:
+    return any(word in _consent_text(candidate) for word in _CONSENT_WORDS)
 
 
 def _pick_submit(candidates: CandidateSet):
@@ -345,11 +367,11 @@ def _pick_submit(candidates: CandidateSet):
             continue
         # F-08-05：对话框 / cookie banner 里的「Continue / Accept」是同意按钮，
         # 点了要么关掉弹窗、要么改隐私设置，绝不能当提交（R3：largefile 的
-        # 提交步骤其实点的是 `#rgpd_ok_btn`）。
+        # 提交步骤其实点的是 `#rgpd_ok_btn`）。T13c：banner 若不是 <dialog>、
+        # 文案又不是同意词（只有「Continue」），就只能靠 id/name 里的 rgpd 认出来。
         if control.extra.get("in_dialog"):
             continue
-        if any(word in f"{candidate.label} {control.text} {control.aria_label}".lower()
-               for word in _CONSENT_WORDS):
+        if _is_consent(candidate):
             continue
         pool.append(candidate)
     if not pool:
@@ -370,7 +392,7 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
     只在「文件框 + 明确的启动文案」时才点：
     - 只接受 button / input[type=submit|button] / [role=button]（``control_type`` 为 button）；
     - 必须可见、唯一、未禁用，且在同一 form 内或邻近文件框；
-    - 文案命中 ``_START_WORDS``，且不命中 ``_CONSENT_WORDS``（F-08-05）；
+    - 文案命中 ``_START_WORDS``，且不命中 ``_CONSENT_WORDS``（F-08-05，含 id/name，T13c）；
     - 位于对话框 / cookie banner 内的一律不认（F-08-05）；
     - 多个候选取「邻近文件框 + form 内 + 命中词数」最高者。
     """
@@ -396,7 +418,8 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
         ).lower()
         if not text.strip() or _is_file_picker(text):
             continue
-        if any(word in text for word in _CONSENT_WORDS):
+        # F-08-05 / T13c：同意类控件连 id/name 一起看（rgpd_ok_btn 的文案只有 Continue）
+        if _is_consent(candidate):
             continue
         hits = [word for word in _START_WORDS if word in text]
         if not hits:
