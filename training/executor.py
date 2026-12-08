@@ -830,7 +830,7 @@ def _find_download_entry(signals: dict, share_url: str) -> str:
     return ""
 
 
-def verify_share_link(
+def _probe_share_once(
     manager,
     share_url: str,
     *,
@@ -839,11 +839,7 @@ def verify_share_link(
     evidence_dir: str | Path | None = None,
     timeout_ms: int = DEFAULT_SHARE_VERIFY_MS,
 ) -> dict:
-    """在**全新隔离上下文**（无 Cookie）里检查分享链接。
-
-    可达只是中间结果：还要能看到测试文件标识/文件名，或页面上存在真实下载入口。
-    是否真的可下载，最终由 Step6 的哈希校验决定。
-    """
+    """单次探测分享页（一次全新隔离上下文）。重试与判定在 ``verify_share_link``。"""
     result = {
         "url": share_url,
         "reachable": False,
@@ -919,6 +915,57 @@ def verify_share_link(
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         session.close()
+    return result
+
+
+def verify_share_link(
+    manager,
+    share_url: str,
+    *,
+    test_file: TestFile,
+    entry_url: str,
+    evidence_dir: str | Path | None = None,
+    timeout_ms: int = DEFAULT_SHARE_VERIFY_MS,
+) -> dict:
+    """在**全新隔离上下文**（无 Cookie）里检查分享链接，并把失败分门别类。
+
+    可达只是中间结果：还要能看到测试文件标识/文件名，或页面上存在真实下载入口。
+    是否真的可下载，最终由 Step6 的哈希校验决定。
+
+    F-08-11（R4 实测：uploadf 被误判成「链接不可用」）——失败分三种，不能混为一谈：
+
+    - ``link_state="dead"``：HTTP 4xx/5xx，链接本身确实不可用；
+    - ``link_state="env_anomaly"``：HTTP 0 / 超时 / 连接错误。**先重试一次**
+      （超时翻倍），仍失败才置 ``env_flaky=True``；这种情况**不判站点死**，
+      候选链接保留为证据，等环境恢复后可复核；
+    - ``link_state="unverified"``：200 但看不到文件名/token/下载入口，即
+      ``SHARE_LINK_NOT_VERIFIED``（例如抓到了营销页）。
+    """
+    result: dict = {}
+    for attempt in (1, 2):
+        # 第一次失败常常只是「慢」：重试给更长的超时
+        result = _probe_share_once(
+            manager, share_url, test_file=test_file, entry_url=entry_url,
+            evidence_dir=evidence_dir if attempt == 1 else None,
+            timeout_ms=timeout_ms * attempt,
+        )
+        result["attempts"] = attempt
+        anomaly = bool(result.get("error")) or int(result.get("status") or 0) == 0
+        if not anomaly or attempt == 2:
+            break
+
+    status = int(result.get("status") or 0)
+    result["env_flaky"] = status == 0
+    if status == 0:
+        result["link_state"] = "env_anomaly"
+    elif 400 <= status < 600:
+        result["link_state"] = "dead"
+    elif result.get("reachable") and (
+        result.get("token_found") or result.get("filename_found") or result.get("download_entry")
+    ):
+        result["link_state"] = "ok"
+    else:
+        result["link_state"] = "unverified"
     return result
 
 
@@ -1340,6 +1387,7 @@ class ExecutionResult:
     started_at: str = ""
     finished_at: str = ""
     elapsed_ms: int = 0
+    login_modal: dict = field(default_factory=dict)   # F-08-09：命中的登录模态证据
 
     def failed_step(self) -> StepLog | None:
         return next((s for s in self.steps if not s.ok), None)
@@ -1353,6 +1401,7 @@ class ExecutionResult:
             "started_at": self.started_at,
             "finished_at": self.finished_at,
             "elapsed_ms": self.elapsed_ms,
+            "login_modal": self.login_modal,
             "variables": {k: v for k, v in self.variables.items()},
             "steps": [s.to_dict() for s in self.steps],
         }
@@ -1603,6 +1652,69 @@ def _dispatch_step(
     raise UnsupportedScenario(f"执行器不支持动作 {action}", reason="UNKNOWN_ACTION")
 
 
+#: F-08-09：登录/注册模态检测。只认「可见密码框」与「可见对话框里的登录文案」，
+#: 导航栏里的 <a>Sign in</a> 只是普通链接，不构成模态。
+_JS_LOGIN_MODAL = r"""() => {
+  function vis(el) {
+    try {
+      const s = window.getComputedStyle(el);
+      if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+      const r = el.getBoundingClientRect();
+      return r.width > 2 && r.height > 2;
+    } catch (e) { return false; }
+  }
+  const signIn = /sign\s*in|sign-in|log\s*in|login|sign\s*up|create\s+(a\s+)?(free\s+)?account|register|登录|登入|注册|вход|войти|anmelden|connexion|iniciar sesi/i;
+  const hits = [];
+  const pws = Array.from(document.querySelectorAll('input[type=password]')).filter(vis);
+  if (pws.length) hits.push({kind: 'password_input', text: '', count: pws.length});
+  const modals = Array.from(document.querySelectorAll('[role=dialog], dialog, [role=alertdialog]')).filter(vis);
+  for (const m of modals) {
+    const text = ((m.innerText || '') + ' ' + (m.getAttribute('aria-label') || '')).trim();
+    if (signIn.test(text)) { hits.push({kind: 'dialog', text: text.slice(0, 120)}); break; }
+  }
+  return {found: hits.length > 0, hits: hits};
+}"""
+
+
+def detect_login_modal(session) -> dict:
+    """检测页面上是否出现了登录/注册模态（F-08-09）。
+
+    R4 实测：comfyfile 选完文件弹 "Sign In to Upload"，执行器仍按原计划点击，
+    最后报成 ``TIMEOUT``——blocked 被写成 failed，报表因此失真。
+    """
+    try:
+        raw = session.page.evaluate(_JS_LOGIN_MODAL)
+    except Exception as exc:  # noqa: BLE001 - 检测失败不能阻断执行
+        return {"found": False, "hits": [], "summary": "", "error": f"{type(exc).__name__}: {exc}"}
+    hits = list(raw.get("hits") or [])
+    summary = "、".join(
+        f"{h.get('kind')}{(':' + str(h.get('text'))[:40]) if h.get('text') else ''}"
+        for h in hits
+    )
+    return {"found": bool(raw.get("found")), "hits": hits, "summary": summary}
+
+
+def _auth_required_error(modal: dict) -> Exception:
+    err = TrainingError(
+        f"页面出现登录/注册模态（{modal.get('summary') or '未识别文案'}），已停止执行，未继续点击",
+        "站点要求登录或注册；按 M09 停在该步，不重试、不伪装成功",
+    )
+    err.code = "AUTH_REQUIRED"      # type: ignore[attr-defined]
+    err.modal = modal               # type: ignore[attr-defined]
+    return err
+
+
+def _guard_login_modal(step, log: StepLog, session, evidence_path) -> None:
+    """步前/步后检查登录模态；命中即抛 AUTH_REQUIRED（带模态证据）。"""
+    modal = detect_login_modal(session)
+    if not modal.get("found"):
+        return
+    log.note = (log.note + f"；检测到登录模态({modal.get('summary')})").strip("；")
+    if evidence_path:
+        _screenshot(session, Path(evidence_path) / f"login-modal-step{step.step}.png")
+    raise _auth_required_error(modal)
+
+
 def execute_sequence(
     sequence: OperationSequence,
     variables: dict,
@@ -1641,6 +1753,7 @@ def execute_sequence(
     ok = True
     error_code = ""
     error = ""
+    login_modal_seen: dict = {}
 
     for step in sequence.steps:
         log = StepLog(
@@ -1657,6 +1770,8 @@ def execute_sequence(
             resolved = _resolve_step_value(step, variables)
             log.value_resolved = resolved
             log.note = _precheck_step(step, resolved, session)
+            # F-08-09：动作之前先看有没有登录模态——有就停在这一步，不点任何东西
+            _guard_login_modal(step, log, session, evidence_path)
             _dispatch_step(
                 step, resolved, session, variables,
                 entry_url=entry_url, test_file=test_file, link_timeout_ms=link_timeout_ms,
@@ -1673,11 +1788,18 @@ def execute_sequence(
                         log.note = (log.note + f"；可选条件未通过: {exc}").strip("；")
                     else:
                         raise
+            # F-08-09：动作之后再查一次——模态往往是点击之后才弹出来的
+            _guard_login_modal(step, log, session, evidence_path)
             log.ok = True
         except Exception as exc:  # noqa: BLE001 - 执行失败要记录，不能中断整批
             log.ok = False
             log.error_code = _code_of(exc)
             log.error = str(exc)
+            modal_hit = getattr(exc, "modal", None)
+            if modal_hit:
+                login_modal_seen = dict(modal_hit)
+                if evidence_path:
+                    _screenshot(session, evidence_path / f"login-modal-step{step.step}.png")
         finally:
             log.elapsed_ms = int((time.time() - step_started) * 1000)
             logs.append(log)
@@ -1700,6 +1822,7 @@ def execute_sequence(
         started_at=started_at,
         finished_at=datetime.now().isoformat(timespec="seconds"),
         elapsed_ms=int((time.time() - started) * 1000),
+        login_modal=login_modal_seen,
     )
     if evidence_path:
         _flush_execution(evidence_path, sequence, logs, run_id, started_at, result=result)
@@ -1820,6 +1943,8 @@ def train_upload(
         "file_url": "",
         "share_link_found": False,
         "share_verified": False,
+        "share_probe": {},
+        "login_modal": {},
         "anonymous": False,
         "artifact_id": "",
         "test_file": {},
@@ -2018,6 +2143,24 @@ def train_upload(
         # ---- 执行失败：不提取链接，直接记失败 ----
         if not execution.ok:
             code = execution.error_code or "EXECUTION_FAILED"
+            if code == "AUTH_REQUIRED":
+                # F-08-09：登录/注册模态是**阻断**，不是失败。停在弹窗那一步，
+                # 不点登录、不点注册，截图留证，分类写 AUTH_REQUIRED。
+                store.finish_run(run_id, "blocked", error_code="AUTH_REQUIRED",
+                                 error_message=execution.error, phase="execute")
+                result.update(
+                    status="blocked",
+                    error_code="AUTH_REQUIRED",
+                    error=execution.error,
+                    storage_policy="requires_auth",
+                    login_modal=execution.login_modal or {},
+                )
+                _save_artifact(
+                    store, run_id, service_id, tf, share_url="", file_url="",
+                    policy="requires_auth",
+                    note=f"登录/注册模态阻断（未继续点击）: {execution.error[:180]}",
+                )
+                return result
             store.finish_run(run_id, "failed", error_code=code,
                              error_message=execution.error, phase="execute")
             result.update(status="failed", error_code=code, error=execution.error)
@@ -2071,6 +2214,22 @@ def train_upload(
         result["share_verification"] = verification
         result["file_url"] = verification.get("download_entry", "")
 
+        # F-08-11：分享页探测的结论单独成段，供 run_summary.results[].share_probe 直接读。
+        # 这里只描述「探测到了什么」，不掺站点判断；冲突时以 link_state 为准。
+        result["share_probe"] = {
+            "url": link.url,
+            "http_status": int(verification.get("status") or 0),
+            "reachable": bool(verification.get("reachable")),
+            "attempts": int(verification.get("attempts") or 1),
+            "env_flaky": bool(verification.get("env_flaky")),
+            "link_state": str(verification.get("link_state") or ""),
+            "filename_found": bool(verification.get("filename_found")),
+            "token_found": bool(verification.get("token_found")),
+            "download_entry_found": bool(verification.get("download_entry")),
+            "error": str(verification.get("error") or "")[:200],
+            "checked_at": datetime.now().isoformat(timespec="seconds"),
+        }
+
         share_policy = verification.get("policy", "unknown")
         # 分享页给出文件时按匿名托管；上传页若明确是 P2P，则保留 P2P 标签（不混入匿名统计）
         if share_policy == "anonymous_hosted":
@@ -2101,8 +2260,11 @@ def train_upload(
 
         # F-07-01：未通过分享页校验的候选链接只作失败留证，不写进 artifacts.share_url。
         # 否则 latest_* / 回放挑选会把营销页（/en/compare/xxx）当成可用分享链接。
+        probe_state = str(verification.get("link_state") or "")
         artifact_note = (
-            "分享页可达但需账号" if blocked_code == "AUTH_REQUIRED"
+            "分享页探测无响应（环境异常，未判定链接失效）" if probe_state == "env_anomaly"
+            else "分享页返回 4xx/5xx（链接已失效）" if probe_state == "dead"
+            else "分享页可达但需账号" if blocked_code == "AUTH_REQUIRED"
             else "P2P 流程，发送方需在线" if final_policy == "p2p_sender_online"
             else "匿名托管，待 Step6 下载校验" if verified
             else "分享链接已提取但未在页面上确认文件"
@@ -2150,10 +2312,29 @@ def train_upload(
             return result
 
         if not verified:
+            state = str(verification.get("link_state") or "")
             reason = (
                 f"分享页 HTTP {verification.get('status')}，可达={verification.get('reachable')}，"
                 f"含文件名={verification.get('filename_found')}，有下载入口={bool(verification.get('download_entry'))}"
             )
+            if state == "env_anomaly":
+                # F-08-11：HTTP 0 / 超时 / 连接错误是**我们这边**的问题，不是站点死。
+                # 记录 env_flaky、保留候选链接证据，但**不写进 artifacts.share_url**
+                # （未校验的链接不进 latest_*，避免污染回放挑选）。
+                reason = (
+                    f"分享页探测失败（{verification.get('attempts')} 次均无响应，HTTP 0）"
+                    f"：{verification.get('error', '')[:120]}；判为环境异常，未判定链接失效"
+                )
+                store.finish_run(run_id, "failed", error_code="ENV_FLAKY",
+                                 error_message=reason, phase="verify")
+                result.update(status="failed", error_code="ENV_FLAKY", error=reason)
+                return result
+            if state == "dead":
+                reason = f"分享页 HTTP {verification.get('status')}（链接失效）"
+                store.finish_run(run_id, "failed", error_code="SHARE_LINK_DEAD",
+                                 error_message=reason, phase="verify")
+                result.update(status="failed", error_code="SHARE_LINK_DEAD", error=reason)
+                return result
             store.finish_run(run_id, "failed", error_code="SHARE_LINK_NOT_VERIFIED",
                              error_message=reason, phase="verify")
             result.update(status="failed", error_code="SHARE_LINK_NOT_VERIFIED", error=reason)

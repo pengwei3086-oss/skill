@@ -857,6 +857,11 @@ def run_batch_full(args: argparse.Namespace) -> int:
         planning = up.get("planning") or {}
         if planning:
             out["planning"] = planning
+        # F-08-11 / F-08-09：分享页探测结论与登录模态证据也带进批次明细
+        if up.get("share_probe"):
+            out["share_probe"] = up["share_probe"]
+        if up.get("login_modal"):
+            out["login_modal"] = up["login_modal"]
         return out
 
     def work(item: dict, attempt: int, manager) -> dict:

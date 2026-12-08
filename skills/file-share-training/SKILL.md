@@ -25,20 +25,20 @@ description: 验收、测试和调用本项目 training 模块的临时文件分
 | `--only` | 逗号分隔精确 URL 或唯一域名；公网操作必填，歧义拒绝。路径、查询参数区分大小写 |
 | `--output-dir` | 汇总根目录，每次生成独立时间戳加随机 ID 子目录 |
 | `--repeat` / `--seed` | verify 重复次数和可复现测试文件种子，默认 1 / 7 |
-| `--suites` | acceptance 的自测组，默认全部 13 组（`browser…stats` + `t01…t06`）；`none` 仍运行独立验收契约测试，仅供快速诊断（返回 `incomplete`/exit 8，不是通过） |
+| `--suites` | acceptance 的自测组，默认全部 16 组（`browser…stats` + `t01…t11`）；`none` 仍运行独立验收契约测试，仅供快速诊断（返回 `incomplete`/exit 8，不是通过） |
 | `--timeout` | 每个子命令超时秒数，默认 300 |
 
 ## 执行流程
 
 1. 根据用户意图选模式；“验收”默认 acceptance，“展示完整链路”用 local-demo。先读取 todo 的本轮范围，不以站点数量达标作为要求。
-2. 执行工作流，保留真实退出码和报告。acceptance 跑 16 组本地自测（172 项）、`check_acceptance` 独立契约（12 项）和 `check_workflow`（6 项），并把三项实际计数与发布分母核对；若提供 db，再做只读完整性、版本、当前 verified 双次序表检查。
+2. 执行工作流，保留真实退出码和报告。acceptance 跑 17 组本地自测（181 项）、`check_acceptance` 独立契约（12 项）和 `check_workflow`（6 项），并把三项实际计数与发布分母核对；若提供 db，再做只读完整性、版本、当前 verified 双次序表检查。
 3. 公网操作依据用户已给的站点和测试授权使用 --only，未给范围时先完成不依赖范围的本地验收。默认使用本程序生成的无敏感测试文本，不能拿用户目录里的任意文件上传。
 4. verify/replay 先检查精确服务入口和已验证次序表，再在数据库快照运行；train/batch 在隔离状态目录训练，不自动覆盖历史数据库。批次默认串行且不自动反复重传。
 5. 读 `workflow.json`、各组日志及独立报告，汇总实现、测试、真实站点结果、问题严重性和建议。失败测试保留失败；不得重跑到通过后删除首次失败，或把部分测试通过说成整体通过。
 
 ## 判定与边界
 
-- 2026-12-04 的独立契约发现 13 项问题（见项目 `training/验收报告_2026-12-04.md`）；T01–T06 已修复 F01–F13。识别到并发或大文件需求时仍要读 `docs/issues.json` 与 FIXES_T06：并发已实测双浏览器 + SQLite 同写，但直链下载默认上限 64MB、只按小探针实测，不宣传大文件能力。
+- 2026-12-04 的独立契约发现 13 项问题（见项目 `training/验收报告_2026-12-04.md`）；T01–T11 已修复 F01–F20，以及 R4 实测暴露的 F-08-09（登录模态误判）/ F-08-11（网络异常当成链接失效）。识别到并发或大文件需求时仍要读 `docs/issues.json` 与 FIXES_T06：并发已实测双浏览器 + SQLite 同写，但直链下载默认上限 64MB、只按小探针实测，不宣传大文件能力。
 - `verify_all` 的 generated/stale 误判已在 T01 修复（`executable` 显式标志），仍不能只看 ready 或退出码：报告里的 `skipped`/`incomplete` 与失败是不同状态。
 - 正常传输成功必须有本次新分享链接、下载字节及 SHA-256 一致和 runs/证据记录。local-demo 成功仅证明本地集成，不能证明公网通用性。
 - T05 起 full/upload/download/重训共用 `analyzer.Planner`：有 key 才调用模型，无 key 或预算用尽降级到规则并记录 `planning.source`/`llm_error`；`full` 接受已校验的 `--plan`；**replay 永远不调用模型**。真实模型 smoke 仍需用户给出端点与预算。

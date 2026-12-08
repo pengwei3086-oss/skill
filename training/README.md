@@ -4,7 +4,7 @@
 按次序表回放」的训练链路。
 
 **验收状态（2026-12-06，T06 刷新）**：`python -m training.workflow --mode acceptance`
-默认跑 16 组自测 **172/172**（原 89 + T01–T05 正反例 42 + T06 并发/文件边界 21 + Step8 的 2 + T08 的 6 + T09 的 6 + T10 的 6）、独立契约 **12/12**、工作流自测 **6/6**，
+默认跑 17 组自测 **181/181**（原 89 + T01–T05 正反例 42 + T06 并发/文件边界 21 + Step8 的 2 + T08 的 6 + T09 的 6 + T10 的 6 + T11 的 9）、独立契约 **12/12**、工作流自测 **6/6**，
 三项分母都写进 `workflow.json` 的 `test_totals` 并与发布分母核对。T01–T05 修复了 F01–F11，
 **T06 修复了 F12/F13**：单站调用改为任务局部计数并与全局对账、真实双浏览器并发 + SQLite 同写、
 硬中断保留已完成项、HTML 只探测头部、直链下载按上限早拒并分块落盘（默认 64MB，仅小探针实测）。
@@ -593,7 +593,7 @@ python -m training.tests.check_t05   # 期望: 7/7 通过（F11 统一规划器�
 
 # 28. T06 并发与文件边界（真实双浏览器 + SQLite 同写；不联网）
 python -m training.tests.check_t06
-#   期望: 21/21 通过；与上面各项合计 172 项分母（含 T08 的 6 项、T09 的 6 项、T10 的 6 项）
+#   期望: 21/21 通过；与上面各项合计 181 项分母（含 T08 的 6 项、T09 的 6 项、T10 的 6 项、T11 的 9 项）
 ```
 
 `list` 模式不碰浏览器的验证方式（进程内检查模块）：
@@ -766,10 +766,11 @@ python -m training.tests.check_planner
   这是有意的保守策略，但不是「纯条件等待」。
 - **随机池需要历史**：冷启动时没有服务通过过「上传+下载」回放，`--mode transfer --random`
   会明确报 `NO_REPLAY_CANDIDATE`，不会退回整张清单随机。
-- **模型只参与 `--mode plan`**：`execute` / `full` / `download` / `replay` / `transfer` /
-  重训都走 `train_upload()`，不传 `llm_call`，即使配置了 key 也不会调用模型。
-  需要模型规划的上传流程，先用 `--mode plan` 产出并导出 JSON，再 `--mode execute --plan <json>`
-  真实执行；`full` 不接受 `--plan`，要哈希校验就用 `--mode download --artifact-id` 补一步。
+- **模型只在有 key 时才参与规划**：`execute` / `full` / `download` / 重训与 `plan` 共用
+  `analyzer.Planner`（T05 起），配置了 key 才会调用模型；无 key 或预算用尽时降级到规则，
+  并记录 `planning.source` / `llm_error` / `llm_rounds`。`replay` 永远不调用模型。
+  `execute` 与 `full` 都接受已校验的 `--plan <json>`（仅上传次序表）；`full` 一次跑完
+  上传 + 下载 + 哈希，不必再用 `--mode download --artifact-id` 补一步。
 - **回放下载不做一次性链接的二次探测**：Step6 训练下载会在下载后再访问分享页；
   回放下载只做本次文件校验，链接条件以训练阶段记录为准。
 - **回放不再「修表」**：状态回写只刷新已验证版本，`generated`/`stale` 不会被回放晋级；
@@ -779,8 +780,8 @@ python -m training.tests.check_planner
 - **真实站点覆盖有限**：完整训练+回放只在 hostize.com 实测；其它站点行为未知。
 - **改名不影响判定**：以字节与哈希为准；站点转码/加水印会被判 `HASH_MISMATCH`（正确结果）。
 - **账号/验证码/付费只记录**：不登录、不绕验证码、不代付。
-- **`save_to` 仍可指向任意路径**：规划校验只要求它是字符串；默认与规则计划都用
-  `DOWNLOAD_DIR`，手写 JSON 可以写别的绝对路径（Step8 批量前建议收紧）。
+- **`save_to` 只允许 `DOWNLOAD_DIR`**：规划校验会拒绝其它取值（T05/F03 起），
+  手写 JSON 也不能把文件写到任意绝对路径；要改落盘位置请改运行变量，不要改计划里的字面量。
 - **批量并发默认串行**：`--concurrency` 可调到 8，但每个任务要独立会话，站点侧可能有速率限制；
   默认仍为 1，避免对公网站点突发压力。
 - **批量新批次默认只跑 5 个样本**：未给 `--limit` 时如此，避免把整张清单当成本轮任务。

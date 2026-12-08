@@ -158,5 +158,37 @@
     "recommendation": "不提高默认值，改为「超时/网络错误按 3 倍超时换页重试一次」，`nav_retry`/`nav_attempts` 记录在 `planning` 段；换页是必须的——同一个 page 上重发 goto 会立刻以 `net::ERR_ABORTED` 失败（本地实测）",
     "status": "fixed",
     "fixed_by": "T10 (2026-12-07)"
+  },
+  {
+    "id": "F21",
+    "priority": "P2",
+    "finding": "登录/注册模态被当成普通失败（R4 实测 / F-08-09）：comfyfile.com 选完文件弹 \"Sign In to Upload\"，执行器仍按原计划点击，最终报 `TIMEOUT`；平台判定为 failed 而不是 blocked，报表失真",
+    "recommendation": "每步动作前后检测登录/注册模态：可见密码框，或可见对话框（[role=dialog]/<dialog>）内出现 Sign in / Log in / Create Account / 注册 等文案；命中即停在当步、判 AUTH_REQUIRED（blocked）、截图留证、不再点击",
+    "status": "fixed",
+    "fixed_by": "T11 (2026-12-07)"
+  },
+  {
+    "id": "F22",
+    "priority": "P2",
+    "finding": "网络异常被当成链接失效（R4 实测 / F-08-11）：uploadf.com 分享页探测返回 HTTP 0，直接判 `SHARE_LINK_NOT_VERIFIED`；同一链接用 curl 走同一代理 200 且内容正确，实际是我们这边的网络抖动",
+    "recommendation": "分享页探测失败分三类：4xx/5xx → SHARE_LINK_DEAD；HTTP 0/超时/连接错误 → 按更长超时重试一次，仍失败记 ENV_FLAKY 且 env_flaky=true（不判站点死、候选链接留证）；200 但无文件名/入口 → SHARE_LINK_NOT_VERIFIED。结论写 run_summary.results[].share_probe",
+    "status": "fixed",
+    "fixed_by": "T11 (2026-12-07)"
+  },
+  {
+    "id": "F23",
+    "priority": "P2",
+    "finding": "启动按钮的「可见 / 邻近文件框」属性只在选中文件之后成立（R4 实测 / F-08-07）：grosfichiers 的 Poursuivre 在向导页脚（in_form=False near_file=False），wdho 的 Начать загрузку 在未展开面板里（visible=False），规划期判定只能落到 submit_strategy=none",
+    "recommendation": "upload_file 之后重新观察再挑一次启动按钮（把 T10 的 explore 分支变成规则路径默认动作），fresh 候选要包含 start_trigger 角色；位置判据放宽为 同 form / near_file / 与文件框同容器",
+    "status": "open",
+    "fixed_by": ""
+  },
+  {
+    "id": "F24",
+    "priority": "P3",
+    "finding": "extract_link 的候选排除原因不落盘（R4 实测 / F-08-10）：错误信息只有「排除了 N 条候选」这个数字，无法复盘为什么没选中真链接（anonymfile 就卡在这里）",
+    "recommendation": "把 rejected[]（url + reason + score）写进 upload-result.json 与 run_summary，便于事后判定是营销页排除、还是根本没出现真链接",
+    "status": "open",
+    "fixed_by": ""
   }
 ]
