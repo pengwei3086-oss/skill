@@ -137,24 +137,42 @@ def planning_evidence(outcome: "PlanOutcome") -> dict:
     这么手工填出来的。这里统一成一段结构化证据，plan / full 两种模式共用。
     """
     details = outcome.details or {}
-    stability = details.get("selector_stability") or {}
-    if stability:
+    raw_stability = details.get("selector_stability") or {}
+    stability: dict = {}
+    if raw_stability:
+        checked_items = [
+            {
+                "step": item.get("step"),
+                "selector": item.get("selector"),
+                "before": item.get("before"),
+                "after": item.get("after"),
+            }
+            for item in (raw_stability.get("unstable") or [])
+        ]
+        probe_items = [
+            {
+                "step": item.get("step"),
+                "selector": item.get("selector"),
+                "before": item.get("before"),
+                "after": item.get("after"),
+                "probe_error": True,
+            }
+            for item in (raw_stability.get("probe_error") or [])
+        ]
+        # 兼容旧数据/手写 details：unstable 里 after == -1 的一律挪进 probe_error
+        for item in list(checked_items):
+            if item.get("after") == -1:
+                checked_items.remove(item)
+                probe_items.append({**item, "probe_error": True})
         stability = {
-            "reloaded": bool(stability.get("reloaded")),
-            "checked": int(stability.get("checked") or 0),
-            "unique_now": int(stability.get("unique_now") or 0),
-            "unstable": [
-                {
-                    "step": item.get("step"),
-                    "selector": item.get("selector"),
-                    "before": item.get("before"),
-                    "after": item.get("after"),
-                }
-                for item in (stability.get("unstable") or [])
-            ],
+            "reloaded": bool(raw_stability.get("reloaded")),
+            "checked": int(raw_stability.get("checked") or 0),
+            "unique_now": int(raw_stability.get("unique_now") or 0),
+            "unstable": checked_items,
+            "probe_error": probe_items,
         }
-        if details.get("selector_stability", {}).get("error"):
-            stability["error"] = details["selector_stability"]["error"]
+        if raw_stability.get("error"):
+            stability["error"] = raw_stability["error"]
     return {
         "submit_missing": str(details.get("submit_missing") or ""),
         "submit_strategy": str(details.get("submit_strategy") or ""),
@@ -801,6 +819,9 @@ def _verify_selector_stability(session, seq, page_url: str) -> dict:
     做法：先在当前 DOM 记一遍每个 selector 的命中数，再重新加载同一页面记第二遍；
     当前唯一（=1）但重载后不再是 1 的，记为不稳定。**只记录，不改写计划**——
     真正的兜底在 ``sbPath``：随机 id 已经不会被选成 selector。
+
+    T13b：``locator_count`` 在查询本身失败时返回 **-1**（页面还没就绪、frame 已换），
+    那不是「0 命中」，不能算不稳定；这类单独归 ``probe_error``，只提示「这次没测成」。
     """
     if session is None or not page_url:
         return {}
@@ -820,17 +841,31 @@ def _verify_selector_stability(session, seq, page_url: str) -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"reloaded": False, "error": f"{type(exc).__name__}: {exc}"}
     after = {selector: session.locator_count(selector, frame) for _, selector, frame in pairs}
-    unstable = [
-        {"step": step, "selector": selector, "before": before.get(selector), "after": after.get(selector)}
-        for step, selector, _ in pairs
-        if before.get(selector) == 1 and after.get(selector) != 1
-    ]
+    unstable: list[dict] = []
+    probe_error: list[dict] = []
+    for step, selector, _ in pairs:
+        before_value = before.get(selector)
+        after_value = after.get(selector)
+        if before_value != 1 or after_value == 1:
+            continue
+        item = {
+            "step": step,
+            "selector": selector,
+            "before": before_value,
+            "after": after_value,
+        }
+        if after_value == -1:
+            # 查询失败 ≠ 元素消失；单列，避免把「没测成」报成「不稳定」
+            probe_error.append({**item, "probe_error": True})
+        else:
+            unstable.append(item)
     return {
         "reloaded": True,
         "page_url": page_url,
         "checked": len(pairs),
         "unique_now": sum(1 for value in before.values() if value == 1),
         "unstable": unstable,
+        "probe_error": probe_error,
     }
 
 

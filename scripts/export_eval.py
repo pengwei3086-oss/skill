@@ -167,18 +167,57 @@ def _pick_result(item: dict, records: list[dict]) -> dict:
     return {}
 
 
-def _short_evidence(result: dict, item: dict) -> str:
+def _relative_to(path: Path, root: Path) -> str:
+    """把绝对路径压成「相对输出根」的 POSIX 路径；不在根下返回空串。"""
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return ""
+
+
+def _short_evidence(
+    result: dict, item: dict, run_dir: Path, run_rel: str, output_root: Path
+) -> tuple[str, bool]:
+    """证据路径按三级回退（T13b），返回 (相对路径, 是否缺失)。
+
+    1. ``run_summary`` / ``detail`` 里的 ``evidence_dir``；
+    2. 计划文件 ``<run_dir>/plans/<domain>_upload_v1.json``（plan 批次没有 run_summary）；
+    3. 批次目录本身（说明「证据在这批里」，但没细到单站）。
+
+    都取不到才返回空串，并让调用方在 JSON 里标 ``evidence_missing``。
+    **绝不返回绝对路径**——协议 §3 要求相对「本轮 output 根」。
+    """
     raw = str(result.get("evidence_dir") or "")
     if not raw:
         detail = item.get("detail") or {}
         raw = str(detail.get("evidence_dir") or "")
-    if not raw:
-        return ""
-    parts = [p for p in Path(raw).parts if p not in ("\\", "/")]
-    if "runs" in parts:
-        index = parts.index("runs")
-        return "/".join(parts[index:])
-    return "/".join(parts[-4:])
+    if raw:
+        cleaned = raw.strip()
+        if not Path(cleaned).is_absolute():
+            return cleaned.strip("/"), False
+        path = Path(cleaned)
+        rel = _relative_to(path, output_root)
+        if rel:
+            return rel, False
+        if path.is_file():
+            rel = _relative_to(path.parent, output_root)
+            if rel:
+                return rel, False
+        parts = [p for p in path.parts if p not in ("\\", "/")]
+        if "runs" in parts:
+            index = parts.index("runs")
+            return "/".join(parts[index:]), False
+        return "/".join(parts[-4:]), False
+
+    domain = str(item.get("domain") or "")
+    plan = run_dir / "plans" / f"{domain}_upload_v1.json"
+    if domain and plan.is_file():
+        return f"{run_rel}/plans/{plan.name}", False
+    # 批次目录回退只认「真的是跑过的一批」（有 batch.jsonl 或 plans/），
+    # 空目录里拼个路径出来等于伪造证据。
+    if (run_dir / "batch.jsonl").is_file() or (run_dir / "plans").is_dir():
+        return run_rel, False
+    return "", True
 
 
 def _derive_reason(item: dict, result: dict) -> str:
@@ -255,14 +294,27 @@ def _sequence(item: dict, result: dict) -> tuple[str, int]:
     return sequence_id, version
 
 
-def build_rows(checkpoint: dict, records: list[dict], exit_ip: str) -> tuple[list[dict], list[str]]:
+def build_rows(
+    checkpoint: dict,
+    records: list[dict],
+    exit_ip: str,
+    run_dir: Path,
+    output_root: Path,
+) -> tuple[list[dict], list[str]]:
     batch_mode = str(checkpoint.get("mode") or "")
+    try:
+        run_rel = run_dir.resolve().relative_to(output_root.resolve()).as_posix()
+    except (ValueError, OSError):
+        run_rel = run_dir.name
     rows: list[dict] = []
     problems: list[str] = []
     for item in checkpoint.get("items") or []:
         result = _pick_result(item, records)
         sequence_id, version = _sequence(item, result)
         detail = item.get("detail") or {}
+        evidence, evidence_missing = _short_evidence(
+            result, item, run_dir, run_rel, output_root
+        )
         rows.append({
             "row": int(item.get("source_row") or 0),
             "url": str(item.get("entry_url") or ""),
@@ -271,7 +323,8 @@ def build_rows(checkpoint: dict, records: list[dict], exit_ip: str) -> tuple[lis
             "version": version,
             "status": str(item.get("status") or result.get("status") or ""),
             "reason": _derive_reason(item, result),
-            "evidence": _short_evidence(result, item),
+            "evidence": evidence,
+            "_evidence_missing": evidence_missing,
             "date": str(result.get("finished_at") or result.get("started_at")
                         or item.get("updated_at") or "")[:10],
             "exit_ip": exit_ip,
@@ -319,7 +372,13 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
         "expect_rows": args.expect_rows,
         "columns": list(COLUMNS),
         "counts": counts,
-        "sites": [{column: row[column] for column in COLUMNS} for row in rows],
+        "sites": [
+            {
+                **{column: row[column] for column in COLUMNS},
+                "note": "evidence_missing=true" if row.get("_evidence_missing") else "",
+            }
+            for row in rows
+        ],
     }
     json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return {"csv": csv_path, "json": json_path, "counts": counts}
@@ -348,7 +407,11 @@ def main(argv: list[str] | None = None) -> int:
         print("[警告] 未记录 HEAD：协议 §8 要求每批记录实际 HEAD，请用 --head 补上")
 
     records = _load_results(args.run_summary)
-    rows, problems = build_rows(checkpoint, records, args.exit_ip)
+    run_dir = checkpoint_path.parent
+    # runs/<batch>/batch_checkpoint.json → 输出根是 runs 的上一级；
+    # 其他布局退化成「批次目录的上一级」，只为把证据压成相对路径。
+    output_root = run_dir.parent.parent if run_dir.parent.name == "runs" else run_dir.parent
+    rows, problems = build_rows(checkpoint, records, args.exit_ip, run_dir, output_root)
 
     if args.lenient:
         soft = [p for p in problems if "reason 不在枚举内" in p]
@@ -372,8 +435,10 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.out_dir) if args.out_dir else checkpoint_path.parent
     written = write_outputs(rows, checkpoint, args, out_dir)
     print(f"[完成] {len(rows)} 行 → {written['csv']}")
+    missing = sum(1 for row in rows if row.get("_evidence_missing"))
     print(f"[完成] 批次 {checkpoint.get('batch_id', '')} head={args.head or '<未记录>'} "
-          f"counts={json.dumps(written['counts'], ensure_ascii=False)}")
+          f"counts={json.dumps(written['counts'], ensure_ascii=False)} "
+          f"evidence_missing={missing}")
     return 0
 
 

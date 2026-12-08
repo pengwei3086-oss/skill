@@ -6,7 +6,12 @@
 2. **枚举与行数**：reason 必须在内置枚举里（未知码直接失败，不乱猜），
    行数默认断言 156（全量台账），可用 `--expect-rows` 覆盖；
 3. **level 推导**：显式值优先，其余按协议 §3 的判据从 checkpoint + run_summary
-   推出来（含 L3-T / L3-D 的 replay 区分、L3-F 只能显式给）。
+   推出来（含 L3-T / L3-D 的 replay 区分、L3-F 只能显式给）；
+4. **证据路径三级回退**（T13b）：run_summary → `plans/<domain>_upload_v1.json` →
+   批次目录；都取不到留空并在 JSON `note` 里标 `evidence_missing=true`；
+   任何情况下都只能是相对路径；
+5. **probe_error 拆分**（T13b）：`selector_stability.unstable` 里 `after == -1`
+   的记录不算不稳定，单独进 `probe_error`。
 
 全部本地：临时目录里造样例 json，子进程调用导出脚本，不联网、不读生产数据。
 
@@ -262,6 +267,102 @@ def case_head_recorded() -> str:
         return "--head 覆盖 checkpoint 里的值并写进 eval.json"
 
 
+def _write_nested(root: Path, items: list[dict]) -> tuple[Path, Path]:
+    """把 checkpoint 写到 <root>/runs/<id>/ 下，模拟真实批次目录。"""
+    run_dir = root / "runs" / "20261208-150000-t13b"
+    run_dir.mkdir(parents=True, exist_ok=True)
+    checkpoint = {
+        "batch_id": "batch_t13b", "head": HEAD, "mode": "plan", "status": "partial",
+        "updated_at": "2026-12-08T15:00:00", "options": {"started_at": "2026-12-08T14:59:00"},
+        "counts": {}, "items": items,
+    }
+    path = run_dir / "batch_checkpoint.json"
+    path.write_text(json.dumps(checkpoint, ensure_ascii=False, indent=2), encoding="utf-8")
+    return run_dir, path
+
+
+def case_evidence_plan_fallback() -> str:
+    with tempfile.TemporaryDirectory(prefix="t13b-plan-") as tmp:
+        root = Path(tmp)
+        run_dir, checkpoint = _write_nested(
+            root, [_item(2, "planonly.test", "planned", upload={"steps": 4, "version": 1})])
+        plans = run_dir / "plans"
+        plans.mkdir()
+        (plans / "planonly.test_upload_v1.json").write_text("{}", encoding="utf-8")
+        out = root / "out"
+        code, log = _run(["--checkpoint", str(checkpoint), "--out-dir", str(out),
+                          "--expect-rows", "1", "--head", "bd13fa4"])
+        assert code == 0, log
+        payload = json.loads((out / "eval.json").read_text(encoding="utf-8"))
+        evidence = payload["sites"][0]["evidence"]
+        assert evidence == "runs/20261208-150000-t13b/plans/planonly.test_upload_v1.json", evidence
+        assert not Path(evidence).is_absolute(), evidence
+        return f"无 run_summary 时回退到计划文件：{evidence}"
+
+
+def case_evidence_batch_fallback() -> str:
+    with tempfile.TemporaryDirectory(prefix="t13b-batch-") as tmp:
+        root = Path(tmp)
+        run_dir, checkpoint = _write_nested(root, [_item(3, "noentry.test", "blocked", "NO_UPLOAD_ENTRY")])
+        (run_dir / "batch.jsonl").write_text("{}\n", encoding="utf-8")
+        out = root / "out"
+        code, log = _run(["--checkpoint", str(checkpoint), "--out-dir", str(out),
+                          "--expect-rows", "1", "--head", "bd13fa4"])
+        assert code == 0, log
+        payload = json.loads((out / "eval.json").read_text(encoding="utf-8"))
+        evidence = payload["sites"][0]["evidence"]
+        assert evidence == "runs/20261208-150000-t13b", evidence
+        assert payload["sites"][0]["note"] == "", payload["sites"][0]
+        return f"无计划文件时回退到批次目录：{evidence}"
+
+
+def case_evidence_missing() -> str:
+    with tempfile.TemporaryDirectory(prefix="t13b-miss-") as tmp:
+        root = Path(tmp)
+        bare = root / "bare"
+        bare.mkdir()
+        checkpoint = bare / "batch_checkpoint.json"
+        checkpoint.write_text(json.dumps({
+            "batch_id": "batch_t13b_bare", "head": HEAD, "mode": "plan",
+            "updated_at": "2026-12-08T15:00:00", "items": [_item(4, "bare.test", "planned")],
+        }, ensure_ascii=False), encoding="utf-8")
+        out = root / "out"
+        code, log = _run(["--checkpoint", str(checkpoint), "--out-dir", str(out),
+                          "--expect-rows", "1", "--head", "bd13fa4"])
+        assert code == 0, log
+        payload = json.loads((out / "eval.json").read_text(encoding="utf-8"))
+        site = payload["sites"][0]
+        assert site["evidence"] == "", site
+        assert site["note"] == "evidence_missing=true", site
+        return "三级都取不到 → evidence 留空、JSON note 标 evidence_missing=true"
+
+
+def case_probe_error_split() -> str:
+    from training.analyzer import PlanOutcome, planning_evidence
+
+    outcome = PlanOutcome()
+    outcome.details = {
+        "selector_stability": {
+            "reloaded": True, "checked": 3, "unique_now": 3,
+            "unstable": [
+                {"step": 3, "selector": "#real-gone", "before": 1, "after": 0},
+                {"step": 4, "selector": "#start_upload_btn", "before": 1, "after": -1},
+            ],
+            "probe_error": [
+                {"step": 5, "selector": "#other", "before": 1, "after": -1, "probe_error": True},
+            ],
+        }
+    }
+    stability = planning_evidence(outcome)["selector_stability"]
+    unstable = stability["unstable"]
+    probe = stability["probe_error"]
+    assert [item["selector"] for item in unstable] == ["#real-gone"], unstable
+    assert {item["selector"] for item in probe} == {"#start_upload_btn", "#other"}, probe
+    assert all(item["probe_error"] is True for item in probe), probe
+    assert all(item["after"] == -1 for item in probe), probe
+    return "after=-1 不进 unstable，单独进 probe_error（含旧数据兼容）"
+
+
 def main() -> int:
     print(f"[导出脚本] {SCRIPT}")
     check("T13 基本导出（列序/无 BOM/JSON）", case_basic_export)
@@ -272,6 +373,10 @@ def main() -> int:
     check("T13 重复 row → exit 2", case_duplicate_rows)
     check("T13 --lenient 降级", case_lenient_downgrade)
     check("T13 --head 记录本批 HEAD", case_head_recorded)
+    check("T13b evidence 回退到计划文件", case_evidence_plan_fallback)
+    check("T13b evidence 回退到批次目录", case_evidence_batch_fallback)
+    check("T13b evidence 缺失 → note 标记", case_evidence_missing)
+    check("T13b after=-1 → probe_error", case_probe_error_split)
     passed = sum(1 for _, ok, _ in RESULTS if ok)
     total = len(RESULTS)
     print(f"\n[结果] {passed}/{total} 通过")
