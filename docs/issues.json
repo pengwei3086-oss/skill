@@ -190,5 +190,29 @@
     "recommendation": "把 rejected[]（url + reason + score）写进 upload-result.json 与 run_summary，便于事后判定是营销页排除、还是根本没出现真链接",
     "status": "open",
     "fixed_by": ""
+  },
+  {
+    "id": "F25",
+    "priority": "P2",
+    "finding": "分享页状态码分类过粗（T13 / 协议 §2 复盘）：5xx 与 429 被判成 `SHARE_LINK_DEAD`（等于把对端临时故障/限流算成站点死链）；403 也被一律判死，而 403 常见于 CDN 按 UA/地区挡，页面证据可能仍指向真实文件",
+    "recommendation": "404/410 判 dead；429 与 5xx 归 env_anomaly（重试一次、env_flaky=true、不判死）；403 落 unverified（不重试、不判死，按页面证据决定 SHARE_LINK_NOT_VERIFIED 还是 blocked）",
+    "status": "fixed",
+    "fixed_by": "T13 (2026-12-08)"
+  },
+  {
+    "id": "F26",
+    "priority": "P2",
+    "finding": "分享页探测没有总预算（T13）：导航层 3× 重试与探测层 2× 重试叠加，最坏是 2×2 次导航，慢站会把单站 15 分钟闸门吃掉一大截，且没有字段能看出这次探测花了多久",
+    "recommendation": "单站探测总预算 ≤120s（含重试）：剩余不足就停止重试并记 budget_exhausted，仍落 ENV；探测关掉导航层自带重试；share_probe 增 probe_elapsed / probe_budget_s / budget_exhausted，run_summary 顶层也带 probe_elapsed",
+    "status": "fixed",
+    "fixed_by": "T13 (2026-12-08)"
+  },
+  {
+    "id": "F27",
+    "priority": "P3",
+    "finding": "批次检查点不记录实际 HEAD（T13）：协议里的基线 hash 是人工抄的快照，代码一改就对不上，事后无法说明这批跑的是哪版",
+    "recommendation": "checkpoint_payload 增 head 字段（批次启动时 git rev-parse HEAD，取不到返回空串不阻断）；导出写进 eval.json.head；协议 §8 明确「以批次的 head 为准」",
+    "status": "fixed",
+    "fixed_by": "T13 (2026-12-08)"
   }
 ]

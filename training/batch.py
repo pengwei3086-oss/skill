@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import time
 from datetime import datetime
 from pathlib import Path
@@ -37,6 +38,31 @@ SUCCESS_STATUS = {
 
 def _now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+_HEAD_CACHE: dict[str, str] = {}
+
+
+def _git_head() -> str:
+    """本批实际 HEAD（T13 / 协议 §8）。
+
+    基线写死在协议里只是「上一次核对的快照」，代码一改就对不上；批次侧每次
+    真去读一遍，检查点里带着 hash，事后才能说清这批跑的是哪版代码。
+    读不到（非 git 目录、没有 git）返回空串，不阻断批次。
+    """
+    if "head" in _HEAD_CACHE:
+        return _HEAD_CACHE["head"]
+    head = ""
+    try:
+        head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(Path(__file__).resolve().parents[1]),
+            capture_output=True, text=True, timeout=5,
+        ).stdout.strip()
+    except Exception:  # noqa: BLE001 - 取 HEAD 失败不影响跑批
+        head = ""
+    _HEAD_CACHE["head"] = head
+    return head
 
 
 def _write_json(path: Path, payload: object) -> None:
@@ -263,6 +289,7 @@ def checkpoint_payload(store, batch_id: str) -> dict:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
     return {
         "batch_id": batch_id,
+        "head": _git_head(),
         "mode": batch.get("mode", ""),
         "status": batch.get("status", ""),
         "updated_at": _now(),

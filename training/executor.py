@@ -839,7 +839,11 @@ def _probe_share_once(
     evidence_dir: str | Path | None = None,
     timeout_ms: int = DEFAULT_SHARE_VERIFY_MS,
 ) -> dict:
-    """单次探测分享页（一次全新隔离上下文）。重试与判定在 ``verify_share_link``。"""
+    """单次探测分享页（一次全新隔离上下文）。重试与预算在 ``verify_share_link``。
+
+    这里关掉导航层自带的 3× 重试（``allow_nav_retry=False``）：外层已经按
+    「2 次尝试」重试，两处叠加会让单站耗时失控，120s 预算就没法兜。
+    """
     result = {
         "url": share_url,
         "reachable": False,
@@ -857,7 +861,7 @@ def _probe_share_once(
         "error": "",
         "screenshot": "",
     }
-    session = manager.open(share_url, timeout_ms=timeout_ms)
+    session = manager.open(share_url, timeout_ms=timeout_ms, allow_nav_retry=False)
     try:
         result["status"] = session.last_status
         if session.error:
@@ -918,6 +922,76 @@ def _probe_share_once(
     return result
 
 
+#: T13（R4 复盘）：单站分享页探测的**总预算**（含重试）。超了只记环境异常，不判站点死。
+PROBE_BUDGET_S = 120.0
+
+
+#: 这些状态码说明「链接本身没了 / 请求本身不对」——重试没有意义
+_PROBE_DEAD_STATUS = (400, 404, 405, 406, 410, 451)
+#: 这些状态码说明「临时不可用 / 被限流」——先重试一次，仍不行按环境异常
+_PROBE_ENV_STATUS = (408, 425, 429)
+#: 这些状态码说明「不肯给」（鉴权 / 付费 / 被挡），要看页面证据，不直接判死
+_PROBE_UNVERIFIED_STATUS = (401, 402, 403)
+
+
+def share_probe_summary(url: str, verification: dict) -> dict:
+    """把一次分享页探测压成 `run_summary.results[].share_probe` 段（T13）。
+
+    只描述「探测到了什么」，不掺站点判断；冲突时以 ``link_state`` 为准。
+    单独成函数是为了让测试能直接断字段（以前这些值只在嵌套 dict 里，导出时要猜）。
+    """
+    return {
+        "url": url,
+        "http_status": int(verification.get("status") or 0),
+        "reachable": bool(verification.get("reachable")),
+        "attempts": int(verification.get("attempts") or 1),
+        "env_flaky": bool(verification.get("env_flaky")),
+        "link_state": str(verification.get("link_state") or ""),
+        "filename_found": bool(verification.get("filename_found")),
+        "token_found": bool(verification.get("token_found")),
+        "download_entry_found": bool(verification.get("download_entry")),
+        # T13：单站探测耗时与预算（含重试），批量排障时直接看这三个数
+        "probe_elapsed": float(verification.get("probe_elapsed") or 0.0),
+        "probe_budget_s": float(verification.get("probe_budget_s") or 0.0),
+        "budget_exhausted": bool(verification.get("budget_exhausted")),
+        "error": str(verification.get("error") or "")[:200],
+        "checked_at": datetime.now().isoformat(timespec="seconds"),
+    }
+
+
+def _probe_retryable(status: int, error: str = "") -> bool:
+    """要不要再试一次：只有临时性失败值得重试（T13）。"""
+    if error or status == 0:
+        return True
+    if status in _PROBE_ENV_STATUS:
+        return True
+    return 500 <= status < 600
+
+
+def _probe_state(status: int, result: dict) -> str:
+    """把 HTTP 状态 + 页面证据归到 ``link_state``（T13 的三分法）。
+
+    - ``dead``：400/404/405/406/410/451 等——链接确实不可用；
+    - ``env_anomaly``：0 / 408 / 425 / 429 / 5xx——**我们这边或对端临时问题**，
+      重试过一次仍如此才落这个状态，不判站点死；
+    - ``unverified``：401/402/403，以及 200 但看不到文件名/token/下载入口。
+      403 常见于 CDN 按 UA/地区挡，页面证据可能仍指向真实文件，所以不直接判死。
+    """
+    if status == 0:
+        return "env_anomaly"
+    if status in _PROBE_ENV_STATUS or 500 <= status < 600:
+        return "env_anomaly"
+    if status in _PROBE_UNVERIFIED_STATUS:
+        return "unverified"
+    if 400 <= status < 500:
+        return "dead"
+    if result.get("reachable") and (
+        result.get("token_found") or result.get("filename_found") or result.get("download_entry")
+    ):
+        return "ok"
+    return "unverified"
+
+
 def verify_share_link(
     manager,
     share_url: str,
@@ -926,46 +1000,55 @@ def verify_share_link(
     entry_url: str,
     evidence_dir: str | Path | None = None,
     timeout_ms: int = DEFAULT_SHARE_VERIFY_MS,
+    budget_s: float = PROBE_BUDGET_S,
 ) -> dict:
     """在**全新隔离上下文**（无 Cookie）里检查分享链接，并把失败分门别类。
 
     可达只是中间结果：还要能看到测试文件标识/文件名，或页面上存在真实下载入口。
     是否真的可下载，最终由 Step6 的哈希校验决定。
 
-    F-08-11（R4 实测：uploadf 被误判成「链接不可用」）——失败分三种，不能混为一谈：
+    F-08-11（R4 实测：uploadf 被误判成「链接不可用」）——失败不能混为一谈；
+    T13 按 R4/R5 复盘把判据再收紧一档：
 
-    - ``link_state="dead"``：HTTP 4xx/5xx，链接本身确实不可用；
-    - ``link_state="env_anomaly"``：HTTP 0 / 超时 / 连接错误。**先重试一次**
-      （超时翻倍），仍失败才置 ``env_flaky=True``；这种情况**不判站点死**，
-      候选链接保留为证据，等环境恢复后可复核；
-    - ``link_state="unverified"``：200 但看不到文件名/token/下载入口，即
-      ``SHARE_LINK_NOT_VERIFIED``（例如抓到了营销页）。
+    - ``link_state="dead"``：HTTP 400/404/410 等，链接本身确实不可用；
+    - ``link_state="env_anomaly"``：HTTP 0 / 超时 / 连接错误 / **408 / 425 / 429 / 5xx**。
+      先重试一次（超时翻倍），仍失败才置 ``env_flaky=True``；这种情况**不判站点死**；
+    - ``link_state="unverified"``：401 / 402 / **403**，以及 200 但看不到文件名/token/
+      下载入口（``SHARE_LINK_NOT_VERIFIED``）。403 不直接判死——CDN 按 UA/地区挡很常见，
+      页面证据可能仍指向真实文件。
+
+    总预算 ``budget_s``（默认 120s）**含重试**：剩余时间不足就停止重试，
+    记 ``budget_exhausted=True``，结论仍落 ``env_anomaly``（ENV），不写站点失败。
     """
+    started = time.monotonic()
     result: dict = {}
+    budget_exhausted = False
     for attempt in (1, 2):
-        # 第一次失败常常只是「慢」：重试给更长的超时
+        remaining_ms = int((budget_s - (time.monotonic() - started)) * 1000)
+        if remaining_ms <= 500:
+            # 预算见底：宁可少试一次，也不让单站无限拖（全量跑时这是硬闸门）
+            budget_exhausted = True
+            break
         result = _probe_share_once(
             manager, share_url, test_file=test_file, entry_url=entry_url,
             evidence_dir=evidence_dir if attempt == 1 else None,
-            timeout_ms=timeout_ms * attempt,
+            timeout_ms=max(1000, min(timeout_ms * attempt, remaining_ms)),
         )
         result["attempts"] = attempt
-        anomaly = bool(result.get("error")) or int(result.get("status") or 0) == 0
-        if not anomaly or attempt == 2:
+        status = int(result.get("status") or 0)
+        if not _probe_retryable(status, str(result.get("error") or "")):
+            break
+        if time.monotonic() - started >= budget_s:
+            budget_exhausted = True
             break
 
     status = int(result.get("status") or 0)
-    result["env_flaky"] = status == 0
-    if status == 0:
-        result["link_state"] = "env_anomaly"
-    elif 400 <= status < 600:
-        result["link_state"] = "dead"
-    elif result.get("reachable") and (
-        result.get("token_found") or result.get("filename_found") or result.get("download_entry")
-    ):
-        result["link_state"] = "ok"
-    else:
-        result["link_state"] = "unverified"
+    state = _probe_state(status, result)
+    result["link_state"] = state
+    result["env_flaky"] = state == "env_anomaly"
+    result["probe_elapsed"] = round(time.monotonic() - started, 2)
+    result["probe_budget_s"] = float(budget_s)
+    result["budget_exhausted"] = budget_exhausted
     return result
 
 
@@ -2216,19 +2299,8 @@ def train_upload(
 
         # F-08-11：分享页探测的结论单独成段，供 run_summary.results[].share_probe 直接读。
         # 这里只描述「探测到了什么」，不掺站点判断；冲突时以 link_state 为准。
-        result["share_probe"] = {
-            "url": link.url,
-            "http_status": int(verification.get("status") or 0),
-            "reachable": bool(verification.get("reachable")),
-            "attempts": int(verification.get("attempts") or 1),
-            "env_flaky": bool(verification.get("env_flaky")),
-            "link_state": str(verification.get("link_state") or ""),
-            "filename_found": bool(verification.get("filename_found")),
-            "token_found": bool(verification.get("token_found")),
-            "download_entry_found": bool(verification.get("download_entry")),
-            "error": str(verification.get("error") or "")[:200],
-            "checked_at": datetime.now().isoformat(timespec="seconds"),
-        }
+        result["share_probe"] = share_probe_summary(link.url, verification)
+        result["probe_elapsed"] = float(verification.get("probe_elapsed") or 0.0)
 
         share_policy = verification.get("policy", "unknown")
         # 分享页给出文件时按匿名托管；上传页若明确是 P2P，则保留 P2P 标签（不混入匿名统计）
@@ -2321,9 +2393,13 @@ def train_upload(
                 # F-08-11：HTTP 0 / 超时 / 连接错误是**我们这边**的问题，不是站点死。
                 # 记录 env_flaky、保留候选链接证据，但**不写进 artifacts.share_url**
                 # （未校验的链接不进 latest_*，避免污染回放挑选）。
+                status_code = int(verification.get("status") or 0)
+                exhausted = bool(verification.get("budget_exhausted"))
                 reason = (
-                    f"分享页探测失败（{verification.get('attempts')} 次均无响应，HTTP 0）"
-                    f"：{verification.get('error', '')[:120]}；判为环境异常，未判定链接失效"
+                    f"分享页探测失败（{verification.get('attempts')} 次，最后一次 HTTP {status_code}，"
+                    f"耗时 {verification.get('probe_elapsed')}s / 预算 {verification.get('probe_budget_s')}s"
+                    f"{'，预算已耗尽' if exhausted else ''}）：{(verification.get('error') or '')[:120]}"
+                    "；判为环境异常（ENV），未判定链接失效"
                 )
                 store.finish_run(run_id, "failed", error_code="ENV_FLAKY",
                                  error_message=reason, phase="verify")

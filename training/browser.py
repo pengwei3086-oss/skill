@@ -476,7 +476,9 @@ def _goto_once(session, url: str, wait_until: str, timeout_ms: int) -> str:
         return f"{type(exc).__name__}: {exc}"
 
 
-def _nav_with_retry(session, url: str, wait_until: str, timeout_ms: int) -> str:
+def _nav_with_retry(
+    session, url: str, wait_until: str, timeout_ms: int, allow_retry: bool = True
+) -> str:
     """打开页面；超时/网络错误时用 3 倍超时**再试一次**（有界，最多两次）。
 
     浏览器导航比 curl 慢很多（R3 实测 3–10 倍），默认 12s 会把只是慢的站点
@@ -486,11 +488,14 @@ def _nav_with_retry(session, url: str, wait_until: str, timeout_ms: int) -> str:
     重试前必须换一个新 page：上一次导航还挂在浏览器里，在同一个 page 上再
     ``goto`` 会立刻以 ``net::ERR_ABORTED`` 失败（本地实测三种绕法里只有换页
     有效），那样「重试」等于没试。
+
+    分享页探测会关掉这一层重试（``allow_retry=False``）：探测自己有「2 次尝试 + 120s 总预算」，
+    两处重试叠加会让最坏耗时变成 2×2 次导航，预算就控不住了。
     """
     first = _goto_once(session, url, wait_until, timeout_ms)
     if not first:
         return ""
-    if not _should_retry_nav(first):
+    if not allow_retry or not _should_retry_nav(first):
         return first
     session.nav_retry = True
     session.nav_attempts = 2
@@ -1285,8 +1290,13 @@ class SessionManager:
         wait_until: str = "domcontentloaded",
         timeout_ms: int | None = None,
         context_options: dict | None = None,
+        allow_nav_retry: bool = True,
     ) -> BrowserSession:
-        """新建隔离上下文并打开页面。打开失败不抛异常，错误记在 session.error。"""
+        """新建隔离上下文并打开页面。打开失败不抛异常，错误记在 session.error。
+
+        ``allow_nav_retry=False`` 时不做 3× 超时重试，耗时严格由调用方给的
+        ``timeout_ms`` 决定（分享页探测的 120s 总预算靠它兜住）。
+        """
         self.start()
         assert self._browser is not None
         options = {"ignore_https_errors": True}
@@ -1298,7 +1308,9 @@ class SessionManager:
         self._sessions.append(session)
         self.opened_count += 1
         timeout = timeout_ms or CONFIG.get("nav_timeout_ms", 12000)
-        session.error = _nav_with_retry(session, url, wait_until, timeout)
+        session.error = _nav_with_retry(
+            session, url, wait_until, timeout, allow_retry=allow_nav_retry
+        )
         return session
 
     def close(self) -> None:

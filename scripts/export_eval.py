@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+"""T13：把一批全量评估结果导出成 `eval.csv` / `eval.json`（协议 §7）。
+
+输入（只读，不改任何原始数据）：
+
+- ``--checkpoint``：批次检查点 ``runs/<batch>/batch_checkpoint.json``，逐站的状态与 detail；
+- ``--run-summary``：一次或多次 ``run_summary.json``（可以是文件、目录，或 run 根目录，
+  目录会递归找 ``run_summary.json``），用来补齐序列版本、哈希、证据路径。
+
+输出（写到 ``--out-dir``，默认与 checkpoint 同目录）：
+
+- ``eval.csv``：固定列序、**UTF-8 无 BOM**，一行一站；
+- ``eval.json``：批次元信息 + ``sites`` 数组 + ``counts``（按 level 计数）。
+
+为什么要有这个脚本：协议 §3 定的 10 个字段散在 checkpoint 的 ``detail`` 和
+run_summary 的 ``results`` 里，手抄一遍必然出现口径漂移。导出只做**搬运与枚举校验**，
+不重新判站点——level 有显式值就原样用，没有才按下面的规则推导。
+
+level 推导（显式 ``detail.level`` / ``item.level`` 优先）：
+
+| 条件 | level |
+| --- | --- |
+| ``storage_policy == p2p_sender_online`` | ``P2P`` |
+| ``AUTH_REQUIRED`` / ``CAPTCHA_REQUIRED`` / ``PAYMENT_REQUIRED`` / status=blocked | ``BLOCKED`` |
+| ``ENV_FLAKY`` / ``NETWORK_ERROR`` / ``SHARE_LINK_UNREACHABLE`` 或 ``share_probe.env_flaky`` | ``ENV`` |
+| 哈希一致（工具下载；replay 批次记 ``L3-D``） | ``L3-T`` / ``L3-D`` |
+| 分享页校验通过（``share_verified`` 或 ``link_state=ok``） | ``L2+`` |
+| 上传完成但链接未通过/已失效 | ``L2`` |
+| 工具侧失败（定位器/规划/取链/超时） | ``TOOL`` |
+| 未识别上传入口 | ``L0`` |
+| 只有计划、未上传 | ``L1`` |
+
+``L3-F``（上传 + 无 Cookie 独立取回 + 哈希一致，如 uploadf）**不自动推导**：
+它需要人工取回证据，导出时请在 batch item 的 ``detail`` 里写 ``"level": "L3-F"``
+并附 ``detail.direct_fetch``（链接、字节数、sha256、日期）。
+
+退出码：0 成功；2 枚举/输入校验失败；3 行数断言失败；4 参数或文件读取失败。
+
+运行：``python scripts/export_eval.py --checkpoint <...> --run-summary <...>``
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import sys
+from pathlib import Path
+
+#: 协议 §3 的固定列序，不要改顺序（下游按位置解析）
+COLUMNS = (
+    "row", "url", "level", "sequence_id", "version",
+    "status", "reason", "evidence", "date", "exit_ip",
+)
+
+LEVELS = ("L0", "L1", "L2", "L2+", "L3-T", "L3-F", "L3-D", "BLOCKED", "P2P", "ENV", "TOOL")
+
+#: reason 只允许错误码，自由文本进 note（协议 §3）。新增错误码时**先加到这里**。
+REASONS = frozenset({
+    "OK",
+    "PLANNED",
+    "NOT_EXECUTED",
+    # 入口/计划
+    "NO_UPLOAD_ENTRY", "NO_SUBMIT_CONTROL", "PLAN_FAILED", "INVALID_PLAN",
+    "RULE_PLAN_INVALID", "UNSUPPORTED_PLAN",
+    # 执行
+    "LOCATOR_NOT_FOUND", "LOCATOR_AMBIGUOUS", "EXECUTION_ERROR", "EXECUTION_FAILED",
+    "MISSING_VARIABLE", "MISSING_ARTIFACT", "TIMEOUT",
+    # 取链/校验
+    "LINK_NOT_FOUND", "LINK_CONSUMED", "SHARE_LINK_NOT_VERIFIED", "SHARE_LINK_DEAD",
+    "SHARE_LINK_UNREACHABLE", "SHARE_LINK_MISSING",
+    # 环境
+    "ENV_FLAKY", "NETWORK_ERROR",
+    # 阻断
+    "AUTH_REQUIRED", "CAPTCHA_REQUIRED", "PAYMENT_REQUIRED",
+    # 存储形态
+    "P2P_SENDER_ONLINE",
+    # 下载/哈希
+    "DOWNLOAD_FAILED", "NO_DOWNLOAD_ENTRY", "HASH_MISMATCH", "SIZE_MISMATCH",
+    # 其它
+    "DB_ERROR", "UNEXPECTED_ERROR",
+})
+
+BLOCKED_CODES = {"AUTH_REQUIRED", "CAPTCHA_REQUIRED", "PAYMENT_REQUIRED"}
+ENV_CODES = {"ENV_FLAKY", "NETWORK_ERROR", "SHARE_LINK_UNREACHABLE"}
+TOOL_CODES = {
+    "LOCATOR_NOT_FOUND", "LOCATOR_AMBIGUOUS", "INVALID_PLAN", "RULE_PLAN_INVALID",
+    "NO_SUBMIT_CONTROL", "MISSING_VARIABLE", "MISSING_ARTIFACT", "TIMEOUT",
+    "LINK_NOT_FOUND", "EXECUTION_ERROR", "EXECUTION_FAILED", "UNSUPPORTED_PLAN",
+    "UNEXPECTED_ERROR", "DB_ERROR",
+}
+#: 上传已完成、只是链接侧没拿到（仍算 L2）
+UPLOADED_CODES = {"SHARE_LINK_NOT_VERIFIED", "SHARE_LINK_DEAD", "LINK_CONSUMED",
+                  "NO_DOWNLOAD_ENTRY", "DOWNLOAD_FAILED", "HASH_MISMATCH", "SIZE_MISMATCH"}
+
+
+def _read_json(path: Path) -> dict:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"[错误] 读不了 {path}: {type(exc).__name__}: {exc}") from exc
+
+
+def _iter_summaries(target: Path) -> list[Path]:
+    if target.is_file():
+        return [target]
+    if target.is_dir():
+        return sorted(target.rglob("run_summary.json"))
+    return []
+
+
+def _load_results(targets: list[str]) -> list[dict]:
+    records: list[dict] = []
+    for raw in targets:
+        path = Path(raw)
+        for file in _iter_summaries(path):
+            data = _read_json(file)
+            for result in data.get("results") or []:
+                records.append({
+                    "mode": str(data.get("mode") or ""),
+                    "batch_run_id": str(data.get("batch_run_id") or ""),
+                    "source": file,
+                    "result": result,
+                })
+    return records
+
+
+def _score(result: dict) -> tuple:
+    """同一站点多次运行时，挑证据最强的那条。"""
+    return (
+        1 if _hash_matched(result) else 0,
+        1 if result.get("share_verified") else 0,
+        1 if result.get("share_link_found") else 0,
+        1 if result.get("status") == "succeeded" else 0,
+        len(json.dumps(result, ensure_ascii=False)),
+    )
+
+
+def _hash_matched(result: dict) -> bool:
+    verification = result.get("verification") or {}
+    if verification.get("hash_matched") is not None:
+        return bool(verification["hash_matched"])
+    if result.get("hash_matched") is not None:
+        return bool(result["hash_matched"])
+    original = result.get("sha256_original") or ""
+    downloaded = result.get("download_sha256") or ""
+    return bool(original and downloaded and original == downloaded)
+
+
+def _pick_result(item: dict, records: list[dict]) -> dict:
+    """按 service_id → 精确 URL → 域名 的顺序找这个站点的最强结果。"""
+    service_id = item.get("service_id") or ""
+    url = (item.get("entry_url") or "").rstrip("/")
+    domain = (item.get("domain") or "").lower()
+
+    def candidates(predicate):
+        return [rec["result"] for rec in records if predicate(rec["result"])]
+
+    for predicate in (
+        lambda r: service_id and r.get("service_id") == service_id,
+        lambda r: url and (r.get("url") or "").rstrip("/") == url,
+        lambda r: domain and (r.get("domain") or "").lower() == domain,
+    ):
+        pool = candidates(predicate)
+        if pool:
+            return max(pool, key=_score)
+    return {}
+
+
+def _short_evidence(result: dict, item: dict) -> str:
+    raw = str(result.get("evidence_dir") or "")
+    if not raw:
+        detail = item.get("detail") or {}
+        raw = str(detail.get("evidence_dir") or "")
+    if not raw:
+        return ""
+    parts = [p for p in Path(raw).parts if p not in ("\\", "/")]
+    if "runs" in parts:
+        index = parts.index("runs")
+        return "/".join(parts[index:])
+    return "/".join(parts[-4:])
+
+
+def _derive_reason(item: dict, result: dict) -> str:
+    detail = item.get("detail") or {}
+    explicit = str(detail.get("reason") or "").upper()
+    if explicit:
+        return explicit
+    code = str(item.get("error_code") or result.get("error_code") or "").upper()
+    if code:
+        return code
+    status = str(item.get("status") or result.get("status") or "").lower()
+    if status in ("pending", ""):
+        return "NOT_EXECUTED"
+    if status == "planned":
+        return "PLANNED"
+    if status in ("succeeded", "downloaded", "passed", "ok"):
+        return "OK"
+    return "NOT_EXECUTED"
+
+
+def _derive_level(item: dict, result: dict, batch_mode: str) -> str:
+    detail = item.get("detail") or {}
+    explicit = str(detail.get("level") or item.get("level") or "").upper()
+    if explicit in LEVELS:
+        return explicit
+
+    probe = detail.get("share_probe") or result.get("share_probe") or {}
+    code = str(item.get("error_code") or result.get("error_code") or "").upper()
+    status = str(item.get("status") or result.get("status") or "").lower()
+    policy = str(result.get("storage_policy") or detail.get("storage_policy") or "").lower()
+
+    if policy == "p2p_sender_online" or code == "P2P_SENDER_ONLINE":
+        return "P2P"
+    if code in BLOCKED_CODES:
+        return "BLOCKED"
+    if code in ENV_CODES or probe.get("env_flaky"):
+        return "ENV"
+    # 注意：计划阶段「没有上传入口」在批次里也记成 status=blocked，
+    # 但那不是站点要求身份/人机/付费（BLOCKED 的定义），只是没识别到入口。
+    # 所以先按错误码落 L0，别让 status=blocked 一锅端成 BLOCKED。
+    if code == "NO_UPLOAD_ENTRY":
+        return "L0"
+    if _hash_matched(result):
+        return "L3-D" if batch_mode in ("replay", "replay_upload") else "L3-T"
+    if result.get("share_verified") or probe.get("link_state") == "ok":
+        return "L2+"
+    if code in UPLOADED_CODES or detail.get("uploaded") is True:
+        return "L2"
+    if code in TOOL_CODES:
+        return "TOOL"
+    if status == "blocked":
+        # 到这一步还没有错误码，只能是执行期/校验期报的阻断（登录模态等）
+        return "BLOCKED"
+    upload = detail.get("upload") or {}
+    if status == "planned":
+        return "L1" if int(upload.get("steps") or 0) > 0 else "L0"
+    if status in ("succeeded", "downloaded", "ok"):
+        return "L2+"
+    return "TOOL" if status in ("failed", "page_error") else "L0"
+
+
+def _sequence(item: dict, result: dict) -> tuple[str, int]:
+    detail = item.get("detail") or {}
+    upload = detail.get("upload") or detail.get("download") or {}
+    sequence = result.get("sequence") or {}
+    sequence_id = str(
+        upload.get("sequence_id") or detail.get("sequence_id") or sequence.get("sequence_id") or ""
+    )
+    version = upload.get("version") or detail.get("version") or sequence.get("version") or 0
+    try:
+        version = int(version)
+    except (TypeError, ValueError):
+        version = 0
+    return sequence_id, version
+
+
+def build_rows(checkpoint: dict, records: list[dict], exit_ip: str) -> tuple[list[dict], list[str]]:
+    batch_mode = str(checkpoint.get("mode") or "")
+    rows: list[dict] = []
+    problems: list[str] = []
+    for item in checkpoint.get("items") or []:
+        result = _pick_result(item, records)
+        sequence_id, version = _sequence(item, result)
+        detail = item.get("detail") or {}
+        rows.append({
+            "row": int(item.get("source_row") or 0),
+            "url": str(item.get("entry_url") or ""),
+            "level": _derive_level(item, result, batch_mode),
+            "sequence_id": sequence_id,
+            "version": version,
+            "status": str(item.get("status") or result.get("status") or ""),
+            "reason": _derive_reason(item, result),
+            "evidence": _short_evidence(result, item),
+            "date": str(result.get("finished_at") or result.get("started_at")
+                        or item.get("updated_at") or "")[:10],
+            "exit_ip": exit_ip,
+            "_domain": str(item.get("domain") or ""),
+            "_note": str(detail.get("note") or ""),
+        })
+    rows.sort(key=lambda r: (r["row"], r["url"]))
+
+    seen: dict[int, str] = {}
+    for row in rows:
+        if row["row"] in seen:
+            problems.append(f"row {row['row']} 重复：{seen[row['row']]} 与 {row['url']}")
+        else:
+            seen[row["row"]] = row["url"]
+    for row in rows:
+        if row["level"] not in LEVELS:
+            problems.append(f"row {row['row']} level 非法：{row['level']!r}")
+        if row["reason"] not in REASONS:
+            problems.append(f"row {row['row']} reason 不在枚举内：{row['reason']!r}（先加进 REASONS）")
+    return rows, problems
+
+
+def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> dict:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = out_dir / "eval.csv"
+    json_path = out_dir / "eval.json"
+
+    with csv_path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.writer(handle, lineterminator="\n")
+        writer.writerow(COLUMNS)
+        for row in rows:
+            writer.writerow([row[column] for column in COLUMNS])
+
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["level"]] = counts.get(row["level"], 0) + 1
+
+    payload = {
+        "batch_id": str(checkpoint.get("batch_id") or ""),
+        "baseline": args.baseline,
+        "head": args.head,
+        "started_at": str((checkpoint.get("options") or {}).get("started_at") or ""),
+        "finished_at": str(checkpoint.get("updated_at") or ""),
+        "exit_ip": args.exit_ip,
+        "expect_rows": args.expect_rows,
+        "columns": list(COLUMNS),
+        "counts": counts,
+        "sites": [{column: row[column] for column in COLUMNS} for row in rows],
+    }
+    json_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return {"csv": csv_path, "json": json_path, "counts": counts}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="导出全量评估结果（eval.csv / eval.json）")
+    parser.add_argument("--checkpoint", required=True, help="batch_checkpoint.json")
+    parser.add_argument("--run-summary", action="append", default=[], help="run_summary.json / 目录，可多次")
+    parser.add_argument("--out-dir", default="", help="输出目录，默认与 checkpoint 同目录")
+    parser.add_argument("--expect-rows", type=int, default=156, help="行数断言，0 表示不校验（默认 156）")
+    parser.add_argument("--baseline", default="B4", help="基线代号（默认 B4）")
+    parser.add_argument("--head", default="", help="本批实际 HEAD，默认取 checkpoint.head")
+    parser.add_argument("--exit-ip", default="", help="本批出口 IP（写在每行末尾）")
+    parser.add_argument("--lenient", action="store_true", help="未知 reason 降级为 EXECUTION_ERROR 而不是失败")
+    args = parser.parse_args(argv)
+
+    checkpoint_path = Path(args.checkpoint)
+    if not checkpoint_path.is_file():
+        print(f"[错误] 找不到 checkpoint: {checkpoint_path}")
+        return 4
+    checkpoint = _read_json(checkpoint_path)
+
+    args.head = args.head or str(checkpoint.get("head") or "")
+    if not args.head:
+        print("[警告] 未记录 HEAD：协议 §8 要求每批记录实际 HEAD，请用 --head 补上")
+
+    records = _load_results(args.run_summary)
+    rows, problems = build_rows(checkpoint, records, args.exit_ip)
+
+    if args.lenient:
+        soft = [p for p in problems if "reason 不在枚举内" in p]
+        problems = [p for p in problems if "reason 不在枚举内" not in p]
+        for row in rows:
+            if row["reason"] not in REASONS:
+                row["reason"] = "EXECUTION_ERROR"
+        for item in soft:
+            print(f"[警告] {item}（已降级为 EXECUTION_ERROR）")
+
+    if problems:
+        for problem in problems:
+            print(f"[错误] {problem}")
+        print(f"[失败] 校验未通过，未写入任何文件（{len(problems)} 项）")
+        return 2
+
+    if args.expect_rows and len(rows) != args.expect_rows:
+        print(f"[失败] 行数断言失败：期望 {args.expect_rows}，实际 {len(rows)}")
+        return 3
+
+    out_dir = Path(args.out_dir) if args.out_dir else checkpoint_path.parent
+    written = write_outputs(rows, checkpoint, args, out_dir)
+    print(f"[完成] {len(rows)} 行 → {written['csv']}")
+    print(f"[完成] 批次 {checkpoint.get('batch_id', '')} head={args.head or '<未记录>'} "
+          f"counts={json.dumps(written['counts'], ensure_ascii=False)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

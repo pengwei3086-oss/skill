@@ -10,15 +10,18 @@
 覆盖：
 
 1. 分享页 404 → `link_state=dead`，错误码 `SHARE_LINK_DEAD`；
-2. 分享页 500 → 同样判失效（4xx/5xx 一律 dead）；
-3. 分享页 200 且含文件名/下载入口 → `link_state=ok`；
-4. 分享页 200 但没有文件名也没有下载入口 → `link_state=unverified`；
-5. 分享页无响应（超时）→ 自动重试一次 → `attempts=2`、`env_flaky=True`、
-   `link_state=env_anomaly`，**不判链接失效**；
-6. 上传流程中点击后弹出登录模态 → 执行在此中断、`error_code=AUTH_REQUIRED`、
+2. 分享页 500 → `link_state=env_anomaly`（T13 起 5xx 归环境，不再判死）；
+3. 分享页 429 → 同样 `env_anomaly`（限流是临时的，重试一次）；
+4. 分享页 403 → `link_state=unverified`（按页面证据，不直接判死）；
+5. 分享页 200 且含文件名/下载入口 → `link_state=ok`；
+6. 分享页 200 但没有文件名也没有下载入口 → `link_state=unverified`；
+7. 分享页无响应（超时）→ 自动重试一次 → `attempts=2`、`env_flaky=True`、
+   `link_state=env_anomaly`，**不判链接失效**；总预算不足时只试一次并记 `budget_exhausted`；
+   `share_probe_summary` 必须带 `probe_elapsed` / `probe_budget_s`（run_summary 直接读）；
+8. 上传流程中点击后弹出登录模态 → 执行在此中断、`error_code=AUTH_REQUIRED`、
    不再继续后续步骤；
-7. 页面上直接有可见密码框 → 同样 `AUTH_REQUIRED`；
-8. 只有导航栏「Sign in」链接（无对话框、无密码框）→ 不误报，正常完成。
+9. 页面上直接有可见密码框 → 同样 `AUTH_REQUIRED`；
+10. 只有导航栏「Sign in」链接（无对话框、无密码框）→ 不误报，正常完成。
 
 运行：python -m training.tests.check_t11
 全部本地执行：只连 127.0.0.1 的临时 HTTP 服务，不联网、不调用模型。
@@ -40,7 +43,13 @@ from training import store
 from training.analyzer import plan_upload
 from training.browser import SessionManager
 from training.config import CONFIG, set_output_dir
-from training.executor import TestFile, execute_sequence, train_upload, verify_share_link
+from training.executor import (
+    TestFile,
+    execute_sequence,
+    share_probe_summary,
+    train_upload,
+    verify_share_link,
+)
 
 RESULTS: list[tuple[str, bool, str]] = []
 FILENAME = "probe_t11_upload.txt"
@@ -94,10 +103,30 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b"gone")
             return
-        if path == "/share/500":
-            self.send_response(500)
+        if path in ("/share/500", "/share/503"):
+            self.send_response(int(path.rsplit("/", 1)[-1]))
             self.end_headers()
             self.wfile.write(b"boom")
+            return
+        if path == "/share/429":
+            self.send_response(429)
+            self.send_header("Retry-After", "1")
+            self.end_headers()
+            self.wfile.write(b"slow down")
+            return
+        if path == "/share/403":
+            body = f"<html><body><h1>{FILENAME}</h1><p>access denied by cdn</p></body></html>"
+            data = body.encode("utf-8")
+            self.send_response(403)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path == "/share/410":
+            self.send_response(410)
+            self.end_headers()
+            self.wfile.write(b"expired")
             return
         if path == "/share/hang":
             # 只接连接不回包：制造 HTTP 0（超时）而不是 4xx
@@ -177,10 +206,11 @@ def _tf(env: _Env, base: str) -> TestFile:
     )
 
 
-def _probe(manager, env, base, page: str, timeout_ms: int = 1500) -> dict:
+def _probe(manager, env, base, page: str, timeout_ms: int = 1500,
+           budget_s: float = 60.0) -> dict:
     return verify_share_link(
         manager, base + page, test_file=_tf(env, base), entry_url=base + "/upload/plain",
-        timeout_ms=timeout_ms,
+        timeout_ms=timeout_ms, budget_s=budget_s,
     )
 
 
@@ -220,12 +250,56 @@ def case_share_404_dead(manager) -> str:
         return "404 → link_state=dead，不重试"
 
 
-def case_share_500_dead(manager) -> str:
+def case_share_500_env(manager) -> str:
     with _Env() as env:
         r = _probe(manager, env, BASE, "/share/500")
         assert r["status"] == 500, r["status"]
+        assert r["attempts"] == 2, r["attempts"]
+        assert r["env_flaky"] is True, r["env_flaky"]
+        assert r["link_state"] == "env_anomaly", r["link_state"]
+        assert "attempts" in r and r["probe_elapsed"] > 0, r.get("probe_elapsed")
+        return f"500 → 重试 {r['attempts']} 次后 env_anomaly（T13：5xx 不判死）"
+
+
+def case_share_429_env(manager) -> str:
+    with _Env() as env:
+        r = _probe(manager, env, BASE, "/share/429")
+        assert r["status"] == 429, r["status"]
+        assert r["attempts"] == 2, r["attempts"]
+        assert r["env_flaky"] is True, r["env_flaky"]
+        assert r["link_state"] == "env_anomaly", r["link_state"]
+        return "429 → 限流按环境异常（重试 1 次，不判死）"
+
+
+def case_share_403_unverified(manager) -> str:
+    with _Env() as env:
+        r = _probe(manager, env, BASE, "/share/403")
+        assert r["status"] == 403, r["status"]
+        assert r["link_state"] == "unverified", r["link_state"]
+        assert r["attempts"] == 1, r["attempts"]
+        assert not r["env_flaky"], r["env_flaky"]
+        return "403 → unverified（不重试、不判死，按页面证据）"
+
+
+def case_share_410_dead(manager) -> str:
+    with _Env() as env:
+        r = _probe(manager, env, BASE, "/share/410")
+        assert r["status"] == 410, r["status"]
         assert r["link_state"] == "dead", r["link_state"]
-        return "500 → link_state=dead（4xx/5xx 一律失效）"
+        return "410 → link_state=dead（已删除/过期）"
+
+
+def case_probe_budget(manager) -> str:
+    with _Env() as env:
+        started = time.time()
+        r = _probe(manager, env, BASE, "/share/hang", timeout_ms=400, budget_s=1.2)
+        elapsed = time.time() - started
+        assert r["attempts"] == 1, r["attempts"]
+        assert r["budget_exhausted"] is True, r["budget_exhausted"]
+        assert r["link_state"] == "env_anomaly", r["link_state"]
+        assert elapsed < 6, f"预算未生效: {elapsed:.1f}s"
+        assert r["probe_elapsed"] <= 1.2 + 0.7, r["probe_elapsed"]
+        return f"预算 1.2s 只试 1 次即停（{r['probe_elapsed']}s），记 budget_exhausted"
 
 
 def case_share_ok(manager) -> str:
@@ -256,6 +330,20 @@ def case_share_env_anomaly(manager) -> str:
         assert r["link_state"] == "env_anomaly", r["link_state"]
         assert elapsed < 12, f"重试耗时异常: {elapsed:.1f}s"
         return f"无响应 → 重试 {r['attempts']} 次后 env_anomaly（未判死），耗时 {elapsed:.1f}s"
+
+
+def case_share_probe_summary(manager) -> str:
+    with _Env() as env:
+        verification = _probe(manager, env, BASE, "/share/ok")
+        probe = share_probe_summary(BASE + "/share/ok", verification)
+        assert probe["http_status"] == 200, probe
+        assert probe["link_state"] == "ok", probe
+        assert probe["attempts"] == 1, probe
+        assert probe["probe_elapsed"] > 0, probe
+        assert probe["probe_budget_s"] > 0, probe
+        assert probe["budget_exhausted"] is False, probe
+        assert probe["checked_at"], probe
+        return f"share_probe 带 probe_elapsed={probe['probe_elapsed']}s / budget={probe['probe_budget_s']}s"
 
 
 def case_login_modal_after_click(manager) -> str:
@@ -312,10 +400,15 @@ def main() -> int:
     with _Server() as server, SessionManager() as manager:
         BASE = server.base
         check("F-08-11 分享页 404 → 失效", lambda: case_share_404_dead(manager))
-        check("F-08-11 分享页 500 → 失效", lambda: case_share_500_dead(manager))
+        check("T13 分享页 410 → 失效", lambda: case_share_410_dead(manager))
+        check("T13 分享页 500 → 环境异常", lambda: case_share_500_env(manager))
+        check("T13 分享页 429 → 环境异常", lambda: case_share_429_env(manager))
+        check("T13 分享页 403 → unverified", lambda: case_share_403_unverified(manager))
+        check("T13 探测预算耗尽 → 只试一次", lambda: case_probe_budget(manager))
         check("F-08-11 分享页 200 + 文件名 → ok", lambda: case_share_ok(manager))
         check("F-08-11 200 无内容 → unverified", lambda: case_share_unverified(manager))
         check("F-08-11 无响应 → 重试 + env_anomaly", lambda: case_share_env_anomaly(manager))
+        check("T13 share_probe 带探测耗时/预算", lambda: case_share_probe_summary(manager))
         check("F-08-09 点击后弹登录模态 → 停", lambda: case_login_modal_after_click(manager))
         check("F-08-09 页面有密码框 → 停", lambda: case_login_password_field(manager))
         check("F-08-09 导航栏 Sign in 不误判", lambda: case_nav_signin_not_modal(manager))
