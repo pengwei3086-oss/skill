@@ -377,6 +377,74 @@ def _is_menu_like(candidate) -> bool:
     return any(word in blob for word in _MENU_WORDS)
 
 
+#: T15：返回/上一步类文案——选完文件后点它等于退回上一步，绝不是提交。
+#: R6 批 4 实测：filetransferx.com 的 `#send-pick-back`「← Back」因为 id 里带 `send`
+#: 拿到了 submit 角色，计划第 4 步写成了「提交上传」，真上传时必然退回。
+#: 用词边界而不是子串：`previous` 含 `prev`，但 `preview` 也含 `prev`，子串会误伤。
+_BACK_RE = re.compile(r"\b(?:back|return|previous|prev)\b")
+_BACK_CJK = ("返回", "上一步", "后退", "回退", "返 回")
+#: 箭头本身就是导航语义（← 上一步 / → 下一步）
+_ARROW_CHARS = ("←", "→", "⟵", "⟶", "◀", "▶", "‹", "›")
+
+
+def _is_back_like(candidate) -> bool:
+    """T15：是不是「返回上一步 / 下一步」这类导航按钮。
+
+    比对范围与同意类一致（label / text / aria-label / id / name），因为
+    `#send-pick-back` 的文案只有「← Back」，真正能证明它语义的是 id 里的 back。
+    """
+    blob = _consent_text(candidate)
+    if any(char in blob for char in _ARROW_CHARS):
+        return True
+    if _BACK_RE.search(blob):
+        return True
+    return any(word in blob for word in _BACK_CJK)
+
+
+def _is_navigation_like(candidate) -> bool:
+    """T15：带真实 href 的控件是导航，不是动作按钮。
+
+    `javascript:` / `#` / `mailto:` / `tel:` 的 href 不产生页面跳转，不算导航。
+    """
+    href = str(candidate.control.extra.get("href") or "").strip().lower()
+    if not href:
+        return False
+    return not href.startswith(("javascript:", "#", "mailto:", "tel:"))
+
+
+#: T15：哪些文本说明「页面有一部分是工具读不到的」。分两类：
+#: frame（跨文档）与 DOM（closed shadow root / 跨域）。两者都不是站点的结论，
+#: 而是工具的观测边界，所以落 TOOL 而不是 L0。
+_FRAME_MARKERS = ("FRAME_EVALUATE_FAILED", "无法读取")
+_DOM_MARKERS = (
+    "CLOSED_SHADOW_ROOT_POSSIBLE", "SHADOW_ROOT", "closed shadow root",
+    "CROSS_ORIGIN", "cross-origin", "跨域",
+)
+
+
+def _is_frame_marker(text: str) -> bool:
+    return any(marker in text for marker in _FRAME_MARKERS)
+
+
+def _unreadable_hits(snapshot) -> list[str]:
+    """T14 / T15：从快照的 ``unsupported`` / ``warnings`` 里找「读不到」的证据。
+
+    同时看 ``unsupported`` 和 ``warnings``：closed shadow root 在 browser 侧
+    是写进 unsupported 的，但跨域 frame 只出现在 warnings 里，漏看 warnings 会
+    让同一个问题换个写法就漏判（R6 批 4 的 fromsmash 就是 unsupported 路径）。
+    """
+    if snapshot is None:
+        return []
+    hits: list[str] = []
+    for attr in ("unsupported", "warnings"):
+        for item in getattr(snapshot, attr, None) or []:
+            text = str(item)
+            if _is_frame_marker(text) or any(marker in text for marker in _DOM_MARKERS):
+                hits.append(text)
+    # 去重但保序：unsupported 与 warnings 可能重复报同一条
+    return list(dict.fromkeys(hits))
+
+
 def _pick_submit(candidates: CandidateSet):
     """挑提交按钮。
 
@@ -394,8 +462,16 @@ def _pick_submit(candidates: CandidateSet):
             continue
         if control.tag not in ("button", "input"):
             continue
-        if not ({"submit", "upload_trigger"} & set(candidate.roles)):
+        roles = set(candidate.roles)
+        if not ({"submit", "upload_trigger"} & roles):
             continue
+        # T15：`upload_trigger` 不能**单独**当提交。它只是「文案里出现 upload」，
+        # 一个 <a role=button href="/upload"> 也会拿到这个角色，点了是跳转不是提交。
+        # 要求：真的是 button 语义（tag 已限 button/input，避免 div/a 伪装），
+        # 且不带会跳转的 href。有 submit 角色的走原逻辑。
+        if "submit" not in roles:
+            if control.control_type != "button" or _is_navigation_like(candidate):
+                continue
         if _is_file_picker(candidate.label):
             continue
         if _in_chrome(candidate):
@@ -411,6 +487,9 @@ def _pick_submit(candidates: CandidateSet):
         # T14：菜单/更多操作/模式开关（"More upload actions"、"Encrypted Upload"）
         # 文案带 upload 但点了只展开菜单或切模式，不是提交。
         if _is_menu_like(candidate):
+            continue
+        # T15：返回/上一步是导航，点它会把页面退回选文件之前
+        if _is_back_like(candidate):
             continue
         pool.append(candidate)
     if not pool:
@@ -462,6 +541,9 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
             continue
         # T14：菜单/开关不点（"More upload actions" 这类文案也命中 start 词）
         if _is_menu_like(candidate):
+            continue
+        # T15：返回/上一步不是「开始传输」；带真实 href 的也不是启动按钮
+        if _is_back_like(candidate) or _is_navigation_like(candidate):
             continue
         hits = [word for word in _START_WORDS if word in text]
         if not hits:
@@ -1016,19 +1098,20 @@ def plan_upload(
         candidates, session=session, test_file=test_file, explore=explore
     )
     outcome.details.update(details)
-    # T14：把「读不到 frame」和「真的没有上传入口」分开。
-    # R6 批 3 的 everytransfer.com：页面里有 iframe >> iframe，Playwright 读不到内部控件，
+    # T14 / T15：把「工具读不到页面」和「真的没有上传入口」分开。
+    # R6 批 3 的 everytransfer.com：页面里有 iframe >> iframe，Playwright 读不到内部控件；
+    # R6 批 4 的 fromsmash.com：自定义元素用了 closed shadow root，内部控件同样读不到。
     # 旧逻辑一律记 NO_UPLOAD_ENTRY / L0，等于把**工具受限**算成**站点没有入口**。
-    frame_errors = [
-        str(item) for item in (getattr(final_snapshot, "unsupported", None) or [])
-        if "FRAME_EVALUATE_FAILED" in str(item) or "无法读取" in str(item)
-    ]
+    unreadable = _unreadable_hits(final_snapshot)
+    frame_errors = [item for item in unreadable if _is_frame_marker(item)]
+    if unreadable:
+        outcome.details["unreadable"] = unreadable
     if frame_errors:
         outcome.details["frame_errors"] = frame_errors
     if not rule_steps:
-        # 只有「页面上确实没有文件框、且没有任何 frame 读取失败」才是纯净的 NO_UPLOAD_ENTRY
-        if skip_reason == "NO_UPLOAD_ENTRY" and frame_errors:
-            outcome.skip_reason = "TOOL_FRAME_ERROR"
+        # 只有「页面上确实没有文件框、且没有任何读不到的区域」才是纯净的 NO_UPLOAD_ENTRY
+        if skip_reason == "NO_UPLOAD_ENTRY" and unreadable:
+            outcome.skip_reason = "TOOL_FRAME_ERROR" if frame_errors else "TOOL_DOM_UNREADABLE"
         else:
             outcome.skip_reason = skip_reason
         return outcome

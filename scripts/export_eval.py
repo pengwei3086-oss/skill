@@ -29,8 +29,9 @@ level 推导（显式 ``detail.level`` / ``item.level`` 优先）：
 | 分享页校验通过（``share_verified`` 或 ``link_state=ok``） | ``L2+`` |
 | 上传完成但链接未通过/已失效 | ``L2`` |
 | 工具侧失败（定位器/规划/取链/超时） | ``TOOL`` |
-| 未识别上传入口，**且没有任何 frame 读不到** | ``L0`` |
+| 未识别上传入口，**且没有任何读不到的区域** | ``L0`` |
 | 未识别上传入口，但页面有 `FRAME_EVALUATE_FAILED`（T14） | ``TOOL`` |
+| 未识别上传入口，但页面有 `CLOSED_SHADOW_ROOT_POSSIBLE` / 跨域读不到（T15） | ``TOOL`` |
 | 只有计划、未上传 | ``L1`` |
 
 ``L3-F``（上传 + 无 Cookie 独立取回 + 哈希一致，如 uploadf）**不自动推导**：
@@ -71,7 +72,7 @@ REASONS = frozenset({
     "NOT_EXECUTED",
     # 入口/计划
     "NO_UPLOAD_ENTRY", "NO_SUBMIT_CONTROL", "PLAN_FAILED", "INVALID_PLAN",
-    "TOOL_FRAME_ERROR",
+    "TOOL_FRAME_ERROR", "TOOL_DOM_UNREADABLE",
     "RULE_PLAN_INVALID", "UNSUPPORTED_PLAN",
     # 执行
     "LOCATOR_NOT_FOUND", "LOCATOR_AMBIGUOUS", "EXECUTION_ERROR", "EXECUTION_FAILED",
@@ -94,7 +95,7 @@ REASONS = frozenset({
 BLOCKED_CODES = {"AUTH_REQUIRED", "CAPTCHA_REQUIRED", "PAYMENT_REQUIRED"}
 ENV_CODES = {"ENV_FLAKY", "NETWORK_ERROR", "SHARE_LINK_UNREACHABLE"}
 TOOL_CODES = {
-    "TOOL_FRAME_ERROR",
+    "TOOL_FRAME_ERROR", "TOOL_DOM_UNREADABLE",
     "LOCATOR_NOT_FOUND", "LOCATOR_AMBIGUOUS", "INVALID_PLAN", "RULE_PLAN_INVALID",
     "NO_SUBMIT_CONTROL", "MISSING_VARIABLE", "MISSING_ARTIFACT", "TIMEOUT",
     "LINK_NOT_FOUND", "EXECUTION_ERROR", "EXECUTION_FAILED", "UNSUPPORTED_PLAN",
@@ -232,21 +233,44 @@ def _short_evidence(
 
 
 def _frame_error_text(item: dict, result: dict) -> str:
-    """T14：把「frame 读不到」的痕迹拼起来（新数据的 code、老数据的 error 文案）。
+    """T14 / T15：把「页面有一部分读不到」的痕迹拼起来。
 
-    R6 批 3 的 `everytransfer.com` 在旧逻辑下是 `status=blocked` + `NO_UPLOAD_ENTRY`，
-    「读不到 iframe」只写在 error 文案里。重导历史批次时不能靠 code 判断，只能看文案。
+    新数据有 error_code，老数据只有文案。重导历史批次时不能靠 code 判断，
+    只能把 item.error / detail.note / result.error 和细节列表全拼起来找。
     """
     detail = item.get("detail") or {}
     parts = [str(item.get("error") or ""), str(detail.get("note") or ""),
              str(result.get("error") or ""), str(result.get("error_message") or "")]
     parts += [str(x) for x in (detail.get("frame_errors") or [])]
+    parts += [str(x) for x in (detail.get("unreadable") or [])]
     return " ".join(part for part in parts if part)
 
 
-def _has_frame_error(item: dict, result: dict) -> bool:
+#: T15：读不到 DOM 的两种形态。frame 与 closed shadow root 都是**工具观测边界**，
+#: 不是站点结论，所以都落 TOOL；只保留错误码区分具体原因。
+_FRAME_MARKERS = ("FRAME_EVALUATE_FAILED", "无法读取")
+_DOM_MARKERS = (
+    "CLOSED_SHADOW_ROOT_POSSIBLE", "SHADOW_ROOT", "closed shadow root",
+    "CROSS_ORIGIN", "cross-origin", "跨域",
+)
+
+
+def _unreadable_kind(item: dict, result: dict) -> str:
+    """返回 ``TOOL_FRAME_ERROR`` / ``TOOL_DOM_UNREADABLE`` / ``""``。
+
+    顺序固定：先认 frame（"无法读取" 这类中文也只在 frame 语境出现），
+    再认 shadow root / 跨域。两者同时出现时记 frame——它是更具体的观测点。
+    """
     text = _frame_error_text(item, result)
-    return "FRAME_EVALUATE_FAILED" in text or "无法读取" in text
+    if any(marker in text for marker in _FRAME_MARKERS):
+        return "TOOL_FRAME_ERROR"
+    if any(marker in text for marker in _DOM_MARKERS):
+        return "TOOL_DOM_UNREADABLE"
+    return ""
+
+
+def _has_dom_unreadable(item: dict, result: dict) -> bool:
+    return bool(_unreadable_kind(item, result))
 
 
 def _derive_reason(item: dict, result: dict) -> str:
@@ -255,9 +279,12 @@ def _derive_reason(item: dict, result: dict) -> str:
     if explicit:
         return explicit
     code = str(item.get("error_code") or result.get("error_code") or "").upper()
-    if code == "NO_UPLOAD_ENTRY" and _has_frame_error(item, result):
-        # T14：这个「没有入口」是读不到 iframe 造成的，按工具侧失败记
-        return "TOOL_FRAME_ERROR"
+    if code == "NO_UPLOAD_ENTRY":
+        # T14 / T15：这个「没有入口」可能是读不到 iframe / shadow root 造成的，
+        # 按工具侧失败记，不能算「站点不支持」。
+        kind = _unreadable_kind(item, result)
+        if kind:
+            return kind
     if code:
         return code
     status = str(item.get("status") or result.get("status") or "").lower()
@@ -290,10 +317,10 @@ def _derive_level(item: dict, result: dict, batch_mode: str) -> str:
     # 注意：计划阶段「没有上传入口」在批次里也记成 status=blocked，
     # 但那不是站点要求身份/人机/付费（BLOCKED 的定义），只是没识别到入口。
     # 所以先按错误码落 L0，别让 status=blocked 一锅端成 BLOCKED。
-    # T14：只有**纯净的** NO_UPLOAD_ENTRY 才落 L0；页面上有 frame 读不到时，
-    # 「没入口」是工具受限的后果，记 TOOL（R6 批 3 的 everytransfer.com）。
+    # T14 / T15：只有**纯净的** NO_UPLOAD_ENTRY 才落 L0；页面上有 frame / shadow root
+    # 读不到时，「没入口」是工具受限的后果，记 TOOL（批 3 everytransfer、批 4 fromsmash）。
     if code == "NO_UPLOAD_ENTRY":
-        return "TOOL" if _has_frame_error(item, result) else "L0"
+        return "TOOL" if _has_dom_unreadable(item, result) else "L0"
     if _hash_matched(result):
         return "L3-D" if batch_mode in ("replay", "replay_upload") else "L3-T"
     if result.get("share_verified") or probe.get("link_state") == "ok":

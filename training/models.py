@@ -55,6 +55,7 @@ RUN_STATUSES = ("pending", "running", "succeeded", "failed", "blocked", "skipped
 ERROR_CODES = (
     "NO_UPLOAD_ENTRY",
     "TOOL_FRAME_ERROR",   # T14：读不到内嵌 iframe（工具受限，不是站点无入口）
+    "TOOL_DOM_UNREADABLE",  # T15：closed shadow root / 跨域区域读不到（同上）
     "NO_DOWNLOAD_ENTRY",
     "LINK_NOT_FOUND",
     "SHARE_LINK_NOT_VERIFIED",

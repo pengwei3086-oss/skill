@@ -246,6 +246,10 @@ def _persist_outcome(store, service_id: str, outcome, plans_dir: Path) -> dict:
             # T14：读不到内嵌 iframe 是工具侧受限，不能记成"站点没有上传入口"
             info["error_code"] = "TOOL_FRAME_ERROR"
             info["error"] = "工具无法读取内嵌 iframe，内部控件未纳入观察"
+        elif outcome.skip_reason == "TOOL_DOM_UNREADABLE":
+            # T15：closed shadow root / 跨域区域读不到，同样是工具侧受限
+            info["error_code"] = "TOOL_DOM_UNREADABLE"
+            info["error"] = "工具无法读取页面局部 DOM（closed shadow root / 跨域），内部控件未纳入观察"
         return info
 
     info["steps"] = len(seq.steps)
@@ -381,6 +385,14 @@ def train_one(manager, service: dict, plans_dir: Path, store,
             frames = (up.details or {}).get("frame_errors") or snapshot.unsupported or []
             result["error"] = "工具无法读取内嵌 iframe，内部控件未纳入观察" + (
                 "；" + "；".join(str(item) for item in frames[:2]) if frames else ""
+            )
+        elif up.skip_reason == "TOOL_DOM_UNREADABLE":
+            # T15：closed shadow root / 跨域读不到 → 同样是工具侧失败
+            result["status"] = "failed"
+            result["error_code"] = "TOOL_DOM_UNREADABLE"
+            hits = (up.details or {}).get("unreadable") or snapshot.unsupported or []
+            result["error"] = "工具无法读取页面局部 DOM（closed shadow root / 跨域），内部控件未纳入观察" + (
+                "；" + "；".join(str(item) for item in hits[:2]) if hits else ""
             )
         else:
             result["status"] = "invalid_plan"
