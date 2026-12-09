@@ -180,6 +180,9 @@ def planning_evidence(outcome: "PlanOutcome") -> dict:
         "submit_text": str(details.get("submit_text") or ""),
         "appeared_after_select": bool(details.get("appeared_after_select")),
         "selector_stability": stability,
+        # T16：猜测型证据单独留痕（只进 note，不参与 level）
+        "shadow_possible": bool(details.get("shadow_possible")),
+        "email_channels": list(details.get("email_channels") or []),
     }
 
 
@@ -412,37 +415,74 @@ def _is_navigation_like(candidate) -> bool:
     return not href.startswith(("javascript:", "#", "mailto:", "tel:"))
 
 
-#: T15：哪些文本说明「页面有一部分是工具读不到的」。分两类：
-#: frame（跨文档）与 DOM（closed shadow root / 跨域）。两者都不是站点的结论，
-#: 而是工具的观测边界，所以落 TOOL 而不是 L0。
-_FRAME_MARKERS = ("FRAME_EVALUATE_FAILED", "无法读取")
-_DOM_MARKERS = (
-    "CLOSED_SHADOW_ROOT_POSSIBLE", "SHADOW_ROOT", "closed shadow root",
-    "CROSS_ORIGIN", "cross-origin", "跨域",
-)
+#: T16：邮件发送渠道（"Invia via email" 是意大利语的「通过邮件发送」）。
+#: 这类按钮点了要么打开邮件客户端、要么进收件人表单，**不生成分享链接**，
+#: 与「← Back」同类但更隐蔽：文案里确实有"发送"语义，容易被当成提交。
+#: 用词边界：`\bmail\b` 不会命中 `mailbox`/`mailfile`，`\bemail\b` 兼容 `e-mail`。
+_EMAIL_RE = re.compile(r"\b(?:e-?mail|mail|courriel)\b")
+_EMAIL_CJK = ("邮件", "邮箱", "電子郵件", "电子邮件")
+
+
+def _is_email_channel(candidate) -> bool:
+    """T16：是不是「通过邮件发送」这类渠道按钮（不能当上传提交）。"""
+    blob = _consent_text(candidate)
+    return bool(_EMAIL_RE.search(blob)) or any(word in blob for word in _EMAIL_CJK)
+
+
+#: T14 / T15 / T16：哪些文本说明「页面有一部分是工具读不到的」。
+#: 只认**正向失败证据**（协议 §2）：frame 求值失败、file input 报告了却没采到、
+#: 跨域 SecurityError、shadow 读取异常。`CLOSED_SHADOW_ROOT_POSSIBLE` 是
+#: 「没文件框 + 有自定义元素」推出来的**猜测**，只记 warning，不抬等级（T16）。
+_FRAME_MARKERS = ("FRAME_EVALUATE_FAILED", "FILE_INPUT_NOT_COLLECTED")
+_DOM_MARKERS = ("SecurityError", "SHADOW_READ_FAILED", "跨域读取失败")
+_POSSIBLE_MARKERS = ("CLOSED_SHADOW_ROOT_POSSIBLE", "closed shadow root", "SHADOW_ROOT")
 
 
 def _is_frame_marker(text: str) -> bool:
-    return any(marker in text for marker in _FRAME_MARKERS)
+    """frame 读取失败要有 **frame 语境**。
+
+    只看「无法读取」不够：T15/T16 的笼统错误文案是
+    「工具无法读取页面局部 DOM（closed shadow root / 跨域）」，也含这四个字，
+    会把猜测型记录继续当成 frame 失败（T16 复现过一次）。
+    """
+    if any(marker in text for marker in _FRAME_MARKERS):
+        return True
+    return "无法读取" in text and "frame" in text.lower()
 
 
-def _unreadable_hits(snapshot) -> list[str]:
-    """T14 / T15：从快照的 ``unsupported`` / ``warnings`` 里找「读不到」的证据。
+def _is_possible_marker(text: str) -> bool:
+    return any(marker in text for marker in _POSSIBLE_MARKERS)
 
-    同时看 ``unsupported`` 和 ``warnings``：closed shadow root 在 browser 侧
-    是写进 unsupported 的，但跨域 frame 只出现在 warnings 里，漏看 warnings 会
-    让同一个问题换个写法就漏判（R6 批 4 的 fromsmash 就是 unsupported 路径）。
+
+def _scan_snapshot(snapshot) -> tuple[list[str], list[str]]:
+    """返回 (真实读取失败, 猜测型提示)。
+
+    同时看 ``unsupported`` 和 ``warnings``：frame 失败在 unsupported，
+    跨域 / shadow 的提示可能只在 warnings，漏看一边就会判歪。
     """
     if snapshot is None:
-        return []
-    hits: list[str] = []
+        return [], []
+    failures: list[str] = []
+    possible: list[str] = []
     for attr in ("unsupported", "warnings"):
         for item in getattr(snapshot, attr, None) or []:
             text = str(item)
             if _is_frame_marker(text) or any(marker in text for marker in _DOM_MARKERS):
-                hits.append(text)
+                failures.append(text)
+            elif _is_possible_marker(text):
+                possible.append(text)
     # 去重但保序：unsupported 与 warnings 可能重复报同一条
-    return list(dict.fromkeys(hits))
+    return list(dict.fromkeys(failures)), list(dict.fromkeys(possible))
+
+
+def _unreadable_hits(snapshot) -> list[str]:
+    """T14 / T15 / T16：只返回**真实**读取失败的证据（猜测不算）。"""
+    return _scan_snapshot(snapshot)[0]
+
+
+def _shadow_possible(snapshot) -> list[str]:
+    """T16：只有「可能存在 closed shadow root」这类猜测，单独留痕。"""
+    return _scan_snapshot(snapshot)[1]
 
 
 def _pick_submit(candidates: CandidateSet):
@@ -490,6 +530,9 @@ def _pick_submit(candidates: CandidateSet):
             continue
         # T15：返回/上一步是导航，点它会把页面退回选文件之前
         if _is_back_like(candidate):
+            continue
+        # T16：邮件发送渠道不是上传提交（点了不生成链接）
+        if _is_email_channel(candidate):
             continue
         pool.append(candidate)
     if not pool:
@@ -544,6 +587,9 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
             continue
         # T15：返回/上一步不是「开始传输」；带真实 href 的也不是启动按钮
         if _is_back_like(candidate) or _is_navigation_like(candidate):
+            continue
+        # T16：邮件渠道同样不是「开始传输」
+        if _is_email_channel(candidate):
             continue
         hits = [word for word in _START_WORDS if word in text]
         if not hits:
@@ -726,6 +772,18 @@ def _rule_upload_steps(
         else:
             details.update(submit_strategy="none", submit_selector="", submit_text="")
             details["submit_missing"] = "NO_SUBMIT_CONTROL"
+            # T16：如果页面上只有「邮件发送」这类渠道按钮，记下来但不点——
+            # 点了不生成分享链接，还会把计划带偏。计划保持「选择即上传」，由后续
+            # extract_link 去拿链接；拿不到就是 LINK_NOT_FOUND，不硬造提交。
+            email_channels = [
+                (c.label or c.control.text or "")[:40]
+                for c in candidates.candidates
+                if c.control.visible
+                and c.control.control_type in ("button", "link")
+                and _is_email_channel(c)
+            ]
+            if email_channels:
+                details["email_channels"] = list(dict.fromkeys(email_channels))[:3]
 
     if submit is not None:
         note = "提交上传"
@@ -1098,18 +1156,24 @@ def plan_upload(
         candidates, session=session, test_file=test_file, explore=explore
     )
     outcome.details.update(details)
-    # T14 / T15：把「工具读不到页面」和「真的没有上传入口」分开。
+    # T14 / T15 / T16：把「工具读不到页面」和「真的没有上传入口」分开。
     # R6 批 3 的 everytransfer.com：页面里有 iframe >> iframe，Playwright 读不到内部控件；
-    # R6 批 4 的 fromsmash.com：自定义元素用了 closed shadow root，内部控件同样读不到。
-    # 旧逻辑一律记 NO_UPLOAD_ENTRY / L0，等于把**工具受限**算成**站点没有入口**。
+    # 记 TOOL_FRAME_ERROR（正向失败证据）。
+    # T16：`CLOSED_SHADOW_ROOT_POSSIBLE` 只是「有自定义元素」的猜测（批 5 的
+    # next-route-announcer / astro-island 就是框架元素），不算证据，只记
+    # `shadow_possible=true`，站点仍是纯净的 NO_UPLOAD_ENTRY（L0）。
     unreadable = _unreadable_hits(final_snapshot)
     frame_errors = [item for item in unreadable if _is_frame_marker(item)]
+    shadow_hints = _shadow_possible(final_snapshot)
     if unreadable:
         outcome.details["unreadable"] = unreadable
+    if shadow_hints:
+        outcome.details["shadow_possible"] = True
+        outcome.details["shadow_hints"] = shadow_hints[:2]
     if frame_errors:
         outcome.details["frame_errors"] = frame_errors
     if not rule_steps:
-        # 只有「页面上确实没有文件框、且没有任何读不到的区域」才是纯净的 NO_UPLOAD_ENTRY
+        # 只有「页面上确实没有文件框、且没有任何真实读取失败」才是纯净的 NO_UPLOAD_ENTRY
         if skip_reason == "NO_UPLOAD_ENTRY" and unreadable:
             outcome.skip_reason = "TOOL_FRAME_ERROR" if frame_errors else "TOOL_DOM_UNREADABLE"
         else:
@@ -1122,6 +1186,14 @@ def plan_upload(
         outcome.rule_error = " / ".join(problems[:5])
         outcome.skip_reason = "RULE_PLAN_INVALID"
         return outcome
+
+    if outcome.details.get("email_channels"):
+        # T16：把「为什么没有提交步骤」写进计划本身，避免下游把它当漏抓
+        seq.note = (
+            "仅识别到邮件发送渠道（"
+            + "、".join(str(x) for x in outcome.details["email_channels"])
+            + "），未点击；按选择即上传处理"
+        )
 
     stability = _verify_selector_stability(session, seq, final_snapshot.url)
     if stability:

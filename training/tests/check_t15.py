@@ -16,7 +16,8 @@ R6 批 4 只读扫描暴露两类问题（发现时未改代码，先记账）�
 3. 真 submit（`Upload`，在 form 里）仍被选中，计划里恰好一步 click；
 4. `upload_trigger` 不能单独当提交：`<a role=button href=/upload>Upload</a>` 0 click，
    `<button>Upload</button>` 仍被选中；
-5. 快照有 `CLOSED_SHADOW_ROOT_POSSIBLE` → `skip_reason=TOOL_DOM_UNREADABLE`；
+5. 快照有 `CLOSED_SHADOW_ROOT_POSSIBLE`（猜测）→ `NO_UPLOAD_ENTRY` + `shadow_possible`；
+   真实读取失败（`SHADOW_READ_FAILED` / `SecurityError`）才是 `TOOL_DOM_UNREADABLE`（T16 起）；
 6. 导出映射：`TOOL_DOM_UNREADABLE` / 老数据（`NO_UPLOAD_ENTRY` + shadow 文案）→ `TOOL`，
    frame 老数据仍是 `TOOL_FRAME_ERROR`，纯净 `NO_UPLOAD_ENTRY` 仍是 `L0`。
 
@@ -198,19 +199,37 @@ def case_upload_trigger_needs_button(manager, base) -> str:
 
 
 def case_shadow_root_maps_to_tool(manager, base) -> str:
-    snapshot = PageSnapshot(
+    """T15 原意是「closed shadow 也算读不到」；T16 起只有**真实**读取失败才算。
+
+    这里保留两类断言：猜测型（`CLOSED_SHADOW_ROOT_POSSIBLE`）落回 `NO_UPLOAD_ENTRY`
+    并标 `shadow_possible`，真实异常（`SHADOW_READ_FAILED` / `SecurityError`）才是
+    `TOOL_DOM_UNREADABLE`；开放 shadow root 的 warning 从头到尾都不算读不到。
+    """
+    guess = PageSnapshot(
         url=base + "/empty.html",
         title="Empty",
         controls=[],
         unsupported=["CLOSED_SHADOW_ROOT_POSSIBLE: 自定义元素的 closed shadow root 不可见"],
     )
     outcome = plan_upload(
-        site_url=base + "/empty.html", domain="127.0.0.1", snapshot=snapshot, session=None
+        site_url=base + "/empty.html", domain="127.0.0.1", snapshot=guess, session=None
     )
     assert outcome.seq is None, "不该生成计划"
-    assert outcome.skip_reason == "TOOL_DOM_UNREADABLE", outcome.skip_reason
-    hits = outcome.details.get("unreadable") or []
-    assert hits and "CLOSED_SHADOW_ROOT_POSSIBLE" in hits[0], outcome.details
+    assert outcome.skip_reason == "NO_UPLOAD_ENTRY", outcome.skip_reason
+    assert outcome.details.get("shadow_possible") is True, outcome.details
+
+    failed = PageSnapshot(
+        url=base + "/empty.html",
+        title="Empty",
+        controls=[],
+        unsupported=["SHADOW_READ_FAILED: SecurityError: 读取 shadowRoot 被拒绝"],
+    )
+    failed_outcome = plan_upload(
+        site_url=base + "/empty.html", domain="127.0.0.1", snapshot=failed, session=None
+    )
+    assert failed_outcome.skip_reason == "TOOL_DOM_UNREADABLE", failed_outcome.skip_reason
+    hits = failed_outcome.details.get("unreadable") or []
+    assert hits and "SHADOW_READ_FAILED" in hits[0], failed_outcome.details
 
     # 开放 shadow root 是**能读**的（browser 会穿透采集），不能因为 warning 里
     # 出现 "shadow root" 就判成读不到——那样会把真的没入口的站点误升级成 TOOL。
@@ -226,7 +245,7 @@ def case_shadow_root_maps_to_tool(manager, base) -> str:
     )
     assert open_outcome.skip_reason == "NO_UPLOAD_ENTRY", open_outcome.skip_reason
     assert not (open_outcome.details.get("unreadable") or []), open_outcome.details
-    return "closed shadow root → TOOL_DOM_UNREADABLE；开放 shadow root 的 warning 不误判"
+    return "猜测 → L0（shadow_possible）；真实读取失败 → TOOL_DOM_UNREADABLE；开放 shadow 不误判"
 
 
 def case_export_maps_unreadable(manager, base) -> str:
@@ -238,9 +257,9 @@ def case_export_maps_unreadable(manager, base) -> str:
             "items": [
                 {"source_row": 2, "entry_url": "https://shadow.test", "domain": "shadow.test",
                  "status": "failed", "error_code": "TOOL_DOM_UNREADABLE", "detail": {},
-                 "error": "工具无法读取页面局部 DOM（closed shadow root / 跨域）",
+                 "error": "工具无法读取页面局部 DOM；SHADOW_READ_FAILED: SecurityError 读取 shadowRoot 被拒绝",
                  "updated_at": "2026-12-09T13:40:00"},
-                # 老数据：code 仍是 NO_UPLOAD_ENTRY，shadow 只写在 error 文案里
+                # 老数据：code 仍是 NO_UPLOAD_ENTRY，只有猜测型 shadow 文案 → T16 起仍是 L0
                 {"source_row": 3, "entry_url": "https://legacy-shadow.test",
                  "domain": "legacy-shadow.test",
                  "status": "blocked", "error_code": "NO_UPLOAD_ENTRY",
@@ -275,12 +294,14 @@ def case_export_maps_unreadable(manager, base) -> str:
         sites = {site["url"]: site for site in payload["sites"]}
         assert sites["https://shadow.test"]["level"] == "TOOL", sites["https://shadow.test"]
         assert sites["https://shadow.test"]["reason"] == "TOOL_DOM_UNREADABLE"
-        assert sites["https://legacy-shadow.test"]["level"] == "TOOL", sites["https://legacy-shadow.test"]
-        assert sites["https://legacy-shadow.test"]["reason"] == "TOOL_DOM_UNREADABLE"
+        # T16：只有猜测型 shadow 文案的老数据不再算 TOOL，落 L0 并在 note 留痕
+        assert sites["https://legacy-shadow.test"]["level"] == "L0", sites["https://legacy-shadow.test"]
+        assert sites["https://legacy-shadow.test"]["reason"] == "NO_UPLOAD_ENTRY"
+        assert "shadow_possible=true" in (sites["https://legacy-shadow.test"]["note"] or "")
         assert sites["https://legacy-frame.test"]["reason"] == "TOOL_FRAME_ERROR"
         assert sites["https://pure.test"]["level"] == "L0", sites["https://pure.test"]
-        assert payload["counts"] == {"TOOL": 3, "L0": 1}, payload["counts"]
-        return "导出：shadow 新老数据都落 TOOL，frame 仍是 TOOL_FRAME_ERROR，纯净 NO_UPLOAD_ENTRY 仍是 L0"
+        assert payload["counts"] == {"TOOL": 2, "L0": 2}, payload["counts"]
+        return "导出：真实读取失败落 TOOL，只有猜测的 shadow 文案落 L0（T16 口径）"
 
 
 def main() -> int:
@@ -292,7 +313,7 @@ def main() -> int:
         check("T15 真 submit 仍被选中", lambda: case_real_submit_still_picked(manager, base))
         check("T15 upload_trigger 需 button 语义且非导航",
               lambda: case_upload_trigger_needs_button(manager, base))
-        check("T15 closed shadow root → TOOL_DOM_UNREADABLE",
+        check("T15/T16 closed shadow 猜测 → L0，真实读取失败 → TOOL",
               lambda: case_shadow_root_maps_to_tool(manager, base))
         check("T15 导出映射 TOOL / L0 分流", lambda: case_export_maps_unreadable(manager, base))
     passed = sum(1 for _, ok, _ in RESULTS if ok)

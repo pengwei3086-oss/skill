@@ -29,9 +29,10 @@ level 推导（显式 ``detail.level`` / ``item.level`` 优先）：
 | 分享页校验通过（``share_verified`` 或 ``link_state=ok``） | ``L2+`` |
 | 上传完成但链接未通过/已失效 | ``L2`` |
 | 工具侧失败（定位器/规划/取链/超时） | ``TOOL`` |
-| 未识别上传入口，**且没有任何读不到的区域** | ``L0`` |
-| 未识别上传入口，但页面有 `FRAME_EVALUATE_FAILED`（T14） | ``TOOL`` |
-| 未识别上传入口，但页面有 `CLOSED_SHADOW_ROOT_POSSIBLE` / 跨域读不到（T15） | ``TOOL`` |
+| 未识别上传入口，**且没有任何正向读取失败证据** | ``L0`` |
+| 未识别上传入口，但页面有 `FRAME_EVALUATE_FAILED` / `FILE_INPUT_NOT_COLLECTED`（T14） | ``TOOL`` |
+| 未识别上传入口，但页面有跨域 `SecurityError` / shadow 读取异常（T15/T16） | ``TOOL`` |
+| 只有 `CLOSED_SHADOW_ROOT_POSSIBLE`（猜测，T16） | ``L0`` + JSON `note` 标 `shadow_possible=true` |
 | 只有计划、未上传 | ``L1`` |
 
 ``L3-F``（上传 + 无 Cookie 独立取回 + 哈希一致，如 uploadf）**不自动推导**：
@@ -246,23 +247,30 @@ def _frame_error_text(item: dict, result: dict) -> str:
     return " ".join(part for part in parts if part)
 
 
-#: T15：读不到 DOM 的两种形态。frame 与 closed shadow root 都是**工具观测边界**，
-#: 不是站点结论，所以都落 TOOL；只保留错误码区分具体原因。
-_FRAME_MARKERS = ("FRAME_EVALUATE_FAILED", "无法读取")
-_DOM_MARKERS = (
-    "CLOSED_SHADOW_ROOT_POSSIBLE", "SHADOW_ROOT", "closed shadow root",
-    "CROSS_ORIGIN", "cross-origin", "跨域",
-)
+#: T16：「读不到」只认**正向失败证据**（协议 §2）。
+#: `CLOSED_SHADOW_ROOT_POSSIBLE` 是「没文件框 + 有自定义元素」推出来的**猜测**，
+#: 不能当 TOOL 证据（R6 批 5 的 next-route-announcer / astro-island 就是这么误判的）。
+#: 猜测只进 note（`shadow_possible=true`），站点仍按纯净 `NO_UPLOAD_ENTRY` 落 L0。
+_FRAME_MARKERS = ("FRAME_EVALUATE_FAILED", "FILE_INPUT_NOT_COLLECTED")
+_DOM_MARKERS = ("SecurityError", "SHADOW_READ_FAILED", "跨域读取失败")
+_POSSIBLE_MARKERS = ("CLOSED_SHADOW_ROOT_POSSIBLE", "closed shadow root", "SHADOW_ROOT")
+
+
+def _is_frame_marker(text: str) -> bool:
+    """frame 读取失败要有 frame 语境（「无法读取」单独出现不算）。"""
+    if any(marker in text for marker in _FRAME_MARKERS):
+        return True
+    return "无法读取" in text and "frame" in text.lower()
 
 
 def _unreadable_kind(item: dict, result: dict) -> str:
     """返回 ``TOOL_FRAME_ERROR`` / ``TOOL_DOM_UNREADABLE`` / ``""``。
 
-    顺序固定：先认 frame（"无法读取" 这类中文也只在 frame 语境出现），
-    再认 shadow root / 跨域。两者同时出现时记 frame——它是更具体的观测点。
+    只认真实读取失败；`CLOSED_SHADOW_ROOT_POSSIBLE` 这类猜测不在此列。
+    顺序固定：先认 frame（要有 frame 语境），再认跨域 / shadow 读取异常。
     """
     text = _frame_error_text(item, result)
-    if any(marker in text for marker in _FRAME_MARKERS):
+    if _is_frame_marker(text):
         return "TOOL_FRAME_ERROR"
     if any(marker in text for marker in _DOM_MARKERS):
         return "TOOL_DOM_UNREADABLE"
@@ -271,6 +279,16 @@ def _unreadable_kind(item: dict, result: dict) -> str:
 
 def _has_dom_unreadable(item: dict, result: dict) -> bool:
     return bool(_unreadable_kind(item, result))
+
+
+def _shadow_possible(item: dict, result: dict) -> bool:
+    """T16：是否只有「可能存在 closed shadow root」这种猜测（不构成 TOOL 证据）。"""
+    detail = item.get("detail") or {}
+    planning = detail.get("planning") or {}
+    if detail.get("shadow_possible") is True or planning.get("shadow_possible") is True:
+        return True
+    text = _frame_error_text(item, result)
+    return any(marker in text for marker in _POSSIBLE_MARKERS)
 
 
 def _derive_reason(item: dict, result: dict) -> str:
@@ -285,6 +303,10 @@ def _derive_reason(item: dict, result: dict) -> str:
         kind = _unreadable_kind(item, result)
         if kind:
             return kind
+    if code == "TOOL_DOM_UNREADABLE" and not _unreadable_kind(item, result):
+        # T16：旧批次（T15 时）把 `CLOSED_SHADOW_ROOT_POSSIBLE` 记成了 TOOL_DOM_UNREADABLE。
+        # 那条证据只是猜测，回退成真正的结论：没有入口。
+        return "NO_UPLOAD_ENTRY"
     if code:
         return code
     status = str(item.get("status") or result.get("status") or "").lower()
@@ -317,9 +339,10 @@ def _derive_level(item: dict, result: dict, batch_mode: str) -> str:
     # 注意：计划阶段「没有上传入口」在批次里也记成 status=blocked，
     # 但那不是站点要求身份/人机/付费（BLOCKED 的定义），只是没识别到入口。
     # 所以先按错误码落 L0，别让 status=blocked 一锅端成 BLOCKED。
-    # T14 / T15：只有**纯净的** NO_UPLOAD_ENTRY 才落 L0；页面上有 frame / shadow root
-    # 读不到时，「没入口」是工具受限的后果，记 TOOL（批 3 everytransfer、批 4 fromsmash）。
-    if code == "NO_UPLOAD_ENTRY":
+    # T14 / T15 / T16：只有**纯净的** NO_UPLOAD_ENTRY 才落 L0；页面上有真实的
+    # frame 读不到 / 跨域 SecurityError 时，「没入口」是工具受限的后果，记 TOOL。
+    # `CLOSED_SHADOW_ROOT_POSSIBLE` 只是猜测（T16），不抬等级，回到 L0。
+    if code in ("NO_UPLOAD_ENTRY", "TOOL_DOM_UNREADABLE"):
         return "TOOL" if _has_dom_unreadable(item, result) else "L0"
     if _hash_matched(result):
         return "L3-D" if batch_mode in ("replay", "replay_upload") else "L3-T"
@@ -401,6 +424,8 @@ def build_rows(
             "exit_ip": exit_ip,
             "_domain": str(item.get("domain") or ""),
             "_note": str(detail.get("note") or ""),
+            # T16：猜测型证据单独记，只进 JSON note，不参与 level
+            "_shadow_possible": _shadow_possible(item, result),
         })
     rows.sort(key=lambda r: (r["row"], r["url"]))
 
@@ -448,7 +473,12 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
                 **{column: row[column] for column in COLUMNS},
                 # T13c：CSV 的 row 是序号，物理行号留在 JSON 里，方便回查 xlsx
                 "source_row": row["_source_row"],
-                "note": "evidence_missing=true" if row.get("_evidence_missing") else "",
+                "note": "；".join(
+                    part for part in (
+                        "evidence_missing=true" if row.get("_evidence_missing") else "",
+                        "shadow_possible=true" if row.get("_shadow_possible") else "",
+                    ) if part
+                ),
             }
             for row in rows
         ],

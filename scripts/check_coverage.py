@@ -8,7 +8,9 @@
    ``seq,url,batch,level``，按 ``seq`` 升序；
 2. 断言：序号必须**连续无缺口**（1..max 全覆盖），否则退出码 3；
 3. 列单：同一 ``seq`` 出现在多批 → 只列出来（复测是有意的，不算错）；
-   但同一 ``seq`` 对应**不同 URL** → 说明行号错位了，退出码 3。
+   但同一 ``seq`` 对应**不同 URL** → 说明行号错位了，退出码 3；
+4. 两套计数（T16）：``batch_rows``（明细行数）与 ``unique_seq``（按序号去重，
+   复测取最近一批的 level）。**对外报告只引用 unique 那一套**。
 
 ``seq`` 就是 ``eval.csv`` 的 ``row`` 列（T13c 起 = 台账序号 = ``source_row - 1``）。
 
@@ -115,6 +117,27 @@ def analyse(rows: list[dict]) -> tuple[list[int], list[dict], list[dict]]:
     return missing, duplicates, conflicts
 
 
+def _level_counts(rows: list[dict]) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for row in rows:
+        counts[row["level"]] = counts.get(row["level"], 0) + 1
+    return dict(sorted(counts.items()))
+
+
+def unique_rows(rows: list[dict]) -> list[dict]:
+    """同一 seq 只留一行：取**最近一批**（batch 标签里带时间戳，字符串序即时间序）。
+
+    复测是有意的（协议 §8），但汇总口径必须按序号去重；否则同一站会被数两次，
+    「99 行 / 5 批」这种说法就会变成 100 个站点。
+    """
+    latest: dict[int, dict] = {}
+    for row in rows:
+        prev = latest.get(row["seq"])
+        if prev is None or row["batch"] > prev["batch"]:
+            latest[row["seq"]] = row
+    return [latest[seq] for seq in sorted(latest)]
+
+
 def write_coverage(rows: list[dict], out: Path) -> Path:
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8", newline="") as handle:
@@ -150,6 +173,17 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[完成] {len(rows)} 行 / {len(batches)} 批 → {out}")
     print(f"[批次] {'、'.join(batches)}")
     print(f"[覆盖] 序号 1..{top}；缺号 {len(missing)} 个 {missing[:10]}")
+
+    # T16：两套计数。批次行数会把复测算两次，跨批汇总只认 unique_seq 这一套。
+    unique = unique_rows(rows)
+    batch_counts = _level_counts(rows)
+    unique_counts = _level_counts(unique)
+    print(f"[计数] batch_rows={len(rows)} level={batch_counts}")
+    print(f"[计数] unique_seq={len(unique)} level={unique_counts}（跨批汇总用这一套）")
+    level_diff = [seq for seq in (row["seq"] for row in duplicates)
+                  if len({r["level"] for r in rows if r["seq"] == seq}) > 1]
+    if level_diff:
+        print(f"[计数] 复测站 level 不一致（按最近一批计）：seq {level_diff}")
     for entry in duplicates:
         flag = "冲突" if entry in conflicts else "复测"
         print(f"[重复] seq {entry['seq']}（{flag}）：{'、'.join(entry['batches'])} → {entry['urls']}")
