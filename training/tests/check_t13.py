@@ -319,8 +319,10 @@ def case_evidence_batch_fallback() -> str:
         payload = json.loads((out / "eval.json").read_text(encoding="utf-8"))
         evidence = payload["sites"][0]["evidence"]
         assert evidence == "runs/20261208-150000-t13b", evidence
-        assert payload["sites"][0]["note"] == "", payload["sites"][0]
-        return f"无计划文件时回退到批次目录：{evidence}"
+        # T19（F-T18-01）：L0 / NO_UPLOAD_ENTRY 的 note 统一补 `entry_unobserved=true`。
+        # 这条用例本来断言 note 为空；口径变了，断言跟着变（不是放宽：仍是精确匹配）。
+        assert payload["sites"][0]["note"] == "entry_unobserved=true", payload["sites"][0]
+        return f"无计划文件时回退到批次目录：{evidence}（note 带 entry_unobserved）"
 
 
 def case_evidence_missing() -> str:

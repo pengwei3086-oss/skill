@@ -194,6 +194,12 @@ def planning_evidence(outcome: "PlanOutcome") -> dict:
         "file_input_hidden": bool(details.get("file_input_hidden")),
         # T18：L0 只是「这次没观察到入口」，不是「站点不支持」
         "entry_unobserved": bool(details.get("entry_unobserved")),
+        # T19：0 文件框时的二次观察结果 / 被拒的入口候选（最多 3 个）
+        "reobserve": str(details.get("reobserve") or ""),
+        "entry_attempts": [
+            {"via": str(item.get("via") or ""), "reason": str(item.get("reason") or "")}
+            for item in (details.get("entry_attempts") or [])
+        ],
     }
 
 
@@ -477,7 +483,10 @@ _CONTACT_WORDS = (
     "contact", "feedback", "message", "subscribe", "newsletter",
     "login", "sign in", "signin", "sign up", "signup", "register",
     "support", "report", "enquiry", "inquiry",
-    "联系", "反馈", "留言", "订阅", "登录", "注册", "支持", "举报", "投诉",
+    # T19：右下角「建议/想法」浮标（sharebeam 的 `#sgBtn`，aria="Send a suggestion"）
+    # 文案带 send，但发的是反馈，不是上传提交。
+    "suggest", "suggestion", "idea", "bug report",
+    "联系", "反馈", "留言", "订阅", "登录", "注册", "支持", "举报", "投诉", "建议",
 )
 
 
@@ -618,6 +627,10 @@ def _pick_submit(candidates: CandidateSet):
                 continue
         if _is_file_picker(_picker_blob(candidate)):
             continue
+        # T19（F-R6-21）：控件自己就包着 file input（dropzone / picker 本体），
+        # 点它等于再开一次文件选择框，不是提交（uploadzipfile 的 dash-bar）。
+        if int(control.extra.get("contains_file") or 0) > 0:
+            continue
         if _in_chrome(candidate):
             continue
         # F-08-05：对话框 / cookie banner 里的「Continue / Accept」是同意按钮，
@@ -695,6 +708,9 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
         ).lower()
         if not text.strip() or _is_file_picker(_picker_blob(candidate)):
             continue
+        # T19：自身含文件框的容器（dropzone）不是「启动传输」按钮
+        if int(control.extra.get("contains_file") or 0) > 0:
+            continue
         # F-08-05 / T13c：同意类控件连 id/name 一起看（rgpd_ok_btn 的文案只有 Continue）
         if _is_consent(candidate):
             continue
@@ -732,30 +748,71 @@ def _pick_link_box(candidates: CandidateSet):
     return None
 
 
-def _pick_entry_link(candidates: CandidateSet, site_url: str):
-    """挑一个同源的站内入口链接，用于「首页 → 上传页」的有限导航。"""
+#: T19（F-R6-19）：入口链接不能指向「别的工具页」。sharebeam 首页的工具菜单里有
+#: `/heic-to-jpg`、`/free-qr-generator` 这类链接，文案里还带 "upload"（"no upload limit"），
+#: 旧逻辑把它当上传入口点进去，用了转换器的 `#hjFile`，整条计划跑偏。
+_TOOL_PATH_WORDS = (
+    "heic", "convert", "converter", "compress", "compressor", "pdf", "jpg", "jpeg",
+    "png", "webp", "gif", "svg", "video", "audio", "mp4", "mp3", "qr", "generator",
+    "resize", "extract", "editor", "merge", "split", "unzip", "zip-to", "to-jpg",
+    "to-pdf", "to-png", "tool", "tools", "calculator", "viewer", "player",
+)
+
+#: 入口页路径的「正向」词。只有路径命中或文案是动作词，才算入口候选。
+_ENTRY_HREF_WORDS = ("upload", "send", "share", "drop", "transfer")
+
+
+def _entry_path_blob(candidate) -> str:
+    href = str(candidate.control.extra.get("href") or "")
+    try:
+        return urlsplit(href).path.lower()
+    except ValueError:
+        return href.lower()
+
+
+def _pick_entry_links(candidates: CandidateSet, site_url: str, limit: int = 3) -> list:
+    """按可信度排序的入口链接候选（最多 ``limit`` 个）。
+
+    三条硬规则（T19）：
+
+    1. 路径或文案命中工具页词表（`heic`/`convert`/`qr`/`pdf`…）→ **直接丢弃**；
+    2. 路径必须命中 `upload/send/share/drop/transfer`，或文案命中 `_ENTRY_ACTION_WORDS`；
+    3. 越像「同页上传动作」越靠前：路径命中 > upload_trigger 角色 > 路径更短。
+    """
     host = urlsplit(site_url).hostname or ""
-    pool = []
+    scored: list[tuple[float, int, object]] = []
     for candidate in candidates.with_role("entry_link", visible_only=True):
         if not candidate.control.unique:
             continue
         href = str(candidate.control.extra.get("href", ""))
-        if href.startswith(("javascript:", "#", "mailto:")):
+        if href.startswith(("javascript:", "#", "mailto:", "tel:")):
             continue
         target_host = urlsplit(href).hostname
         if href.startswith("http") and target_host and host and target_host != host:
             continue
-        # F-08-02：标题/页头/导航里的链接不是上传入口，点了只会把页面带到别处
+        # F-08-02：标题/页头/导航里的链接不是上传入口
         if _in_chrome(candidate):
             continue
+        path = _entry_path_blob(candidate)
         text = f"{candidate.label} {candidate.control.text}".lower()
-        if not any(word in text for word in _ENTRY_ACTION_WORDS):
+        # 只按**路径**判工具页：文案里出现 "convert" 的入口（"Convert & share"）仍可能是
+        # 真上传页，路径才是「这个链接去哪」的硬信号。
+        if any(word in path for word in _TOOL_PATH_WORDS):
             continue
-        pool.append(candidate)
-    if not pool:
-        return None
-    upload_first = [c for c in pool if "upload_trigger" in c.roles]
-    return (upload_first or pool)[0]
+        path_hit = any(word in path for word in _ENTRY_HREF_WORDS)
+        text_hit = any(word in text for word in _ENTRY_ACTION_WORDS)
+        if not (path_hit or text_hit):
+            continue
+        score = 0.0
+        if path_hit:
+            score += 2.0
+        if "upload_trigger" in candidate.roles:
+            score += 1.0
+        if text_hit:
+            score += 0.5
+        scored.append((score, -len(path), candidate))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:limit]]
 
 
 def _renumber(steps: list[OperationStep]) -> list[OperationStep]:
@@ -774,7 +831,13 @@ def _discover_upload_page(
     candidates: CandidateSet,
     policy: PlanPolicy,
 ) -> tuple[PageSnapshot, CandidateSet, list[OperationStep], list[dict]]:
-    """首页没有文件框时，点一次站内入口链接再观察。最多一跳。"""
+    """首页没有文件框时，点一次站内入口链接再观察。
+
+    T19（F-R6-19）：候选按可信度排序，**最多试 3 个**；每次点击后必须真的出现
+    file input 才算「进到上传页」，否则退回入口试下一个。全失败就返回原快照，
+    由调用方落 `NO_UPLOAD_ENTRY` + `entry_unobserved=true`——
+    绝不再出现「点进别的工具页也算入口」的事（sharebeam 的 HEIC 转换器就是这么跑偏的）。
+    """
     outcome_snapshot = snapshot
     outcome_candidates = candidates
     steps: list[OperationStep] = []
@@ -783,36 +846,51 @@ def _discover_upload_page(
     if session is None or candidates.file_inputs():
         return outcome_snapshot, outcome_candidates, steps, route
 
-    link = _pick_entry_link(candidates, site_url)
-    if link is None:
+    links = _pick_entry_links(candidates, site_url)
+    if not links:
         return outcome_snapshot, outcome_candidates, steps, route
 
-    result = session.act("click", link.selector, frame=link.frame)
-    if not result.ok:
-        return outcome_snapshot, outcome_candidates, steps, route
+    for link in links:
+        result = session.act("click", link.selector, frame=link.frame)
+        if not result.ok:
+            route.append({
+                "from": snapshot.url, "to": "", "via": link.selector,
+                "rejected": True, "reason": "CLICK_FAILED",
+            })
+            continue
 
-    after = session.observe(settle=True)
-    if after.error or after.url == snapshot.url or not after.file_inputs:
-        # 这次点击没进到上传页：退回入口，避免给执行器留下半截导航
-        session.goto(site_url)
-        return outcome_snapshot, outcome_candidates, steps, route
+        after = session.observe(settle=True)
+        if not after.error and after.file_inputs:
+            outcome_snapshot = after
+            outcome_candidates.add_snapshot(after)
+            steps.append(
+                OperationStep(
+                    step=0,
+                    action="click",
+                    control_name=(link.label or "上传入口")[:40],
+                    selector=link.selector,
+                    selector_kind=link.control.selector_kind,
+                    frame=link.frame,
+                    expected=Condition("url_changed", timeout_ms=15000),
+                    timeout_ms=15000,
+                    note=f"从首页进入上传页：{after.title[:40]}",
+                )
+            )
+            route.append({"from": snapshot.url, "to": after.url, "via": link.selector})
+            return outcome_snapshot, outcome_candidates, steps, route
 
-    outcome_snapshot = after
-    outcome_candidates.add_snapshot(after)
-    steps.append(
-        OperationStep(
-            step=0,
-            action="click",
-            control_name=(link.label or "上传入口")[:40],
-            selector=link.selector,
-            selector_kind=link.control.selector_kind,
-            frame=link.frame,
-            expected=Condition("url_changed", timeout_ms=15000),
-            timeout_ms=15000,
-            note=f"从首页进入上传页：{after.title[:40]}",
-        )
-    )
-    route.append({"from": snapshot.url, "to": after.url, "via": link.selector})
+        # 点进去了但没看到文件框：记下这次尝试，回退到入口页再试下一个
+        route.append({
+            "from": snapshot.url, "to": after.url or "", "via": link.selector,
+            "rejected": True, "reason": "NO_FILE_INPUT",
+        })
+        if after.url and after.url != snapshot.url:
+            try:
+                session.goto(site_url)
+                session.observe(settle=True)
+            except Exception:  # noqa: BLE001 - 回退失败就停止尝试，保持原快照
+                break
+
     return outcome_snapshot, outcome_candidates, steps, route
 
 
@@ -1239,6 +1317,22 @@ def plan_upload(
     outcome = PlanOutcome(language=language, language_evidence=evidence)
 
     candidates = CandidateSet.from_snapshot(snapshot, "upload")
+    # T19（F-R6-22）：0 文件框时再等 1s 重观察一次。R6 批 8 的 veilshare / u.ua 静态页
+    # 各有 2 个隐藏 file input，但第一次观察是 0——SPA 首帧还没把上传区挂上来。
+    # 仍然 0 才落 `entry_unobserved`（不是「站点没有入口」）。
+    reobserve = ""
+    if session is not None and snapshot.file_inputs_total == 0:
+        try:
+            session.page.wait_for_timeout(1000)
+            again = session.observe(settle=True)
+        except Exception:  # noqa: BLE001 - 重观察失败就沿用原快照
+            again = None
+        if again is not None and not again.error and again.file_inputs_total:
+            snapshot = again
+            candidates = CandidateSet.from_snapshot(snapshot, "upload")
+            reobserve = "file_inputs_appeared"
+        else:
+            reobserve = "still_zero"
     # 入口步（第 1 步）打开的是**入口页**，所以它的预期条件必须在导航前的那张快照上算。
     # 用导航后的快照会让「打开首页」去等只有内页才有的控件，常见站点第一步就超时。
     entry_condition = _entry_condition(candidates, snapshot)
@@ -1295,6 +1389,13 @@ def plan_upload(
         candidates, session=session, test_file=test_file, explore=explore
     )
     outcome.details.update(details)
+    if reobserve:
+        outcome.details["reobserve"] = reobserve
+    rejected = [item for item in route if item.get("rejected")]
+    if rejected:
+        # T19：入口候选被拒的原因（点不动 / 点进去没有文件框）要留痕，
+        # 否则「试了 3 个入口都不行」和「压根没入口」在报告里长得一样。
+        outcome.details["entry_attempts"] = rejected
     # T14 / T15 / T16：把「工具读不到页面」和「真的没有上传入口」分开。
     # R6 批 3 的 everytransfer.com：页面里有 iframe >> iframe，Playwright 读不到内部控件；
     # 记 TOOL_FRAME_ERROR（正向失败证据）。

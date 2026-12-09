@@ -429,6 +429,14 @@ def build_rows(
             # T16：猜测型证据单独记，只进 JSON note，不参与 level
             "_shadow_possible": _shadow_possible(item, result),
         })
+
+    # T19（F-T18-01）：L0 / NO_UPLOAD_ENTRY 一律补 `entry_unobserved=true`。
+    # 这条 note 的语义是「这次没观察到入口」，不是「站点不支持上传」——放在级别旁边，
+    # 避免下游（人或脚本）把 L0 直接读成站点结论。
+    for row in rows:
+        row["_entry_unobserved"] = (
+            row["level"] == "L0" and row["reason"] == "NO_UPLOAD_ENTRY"
+        )
     rows.sort(key=lambda r: (r["row"], r["url"]))
 
     seen: dict[int, str] = {}
@@ -479,6 +487,7 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
                     part for part in (
                         "evidence_missing=true" if row.get("_evidence_missing") else "",
                         "shadow_possible=true" if row.get("_shadow_possible") else "",
+                        "entry_unobserved=true" if row.get("_entry_unobserved") else "",
                     ) if part
                 ),
             }

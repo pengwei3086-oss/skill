@@ -297,12 +297,26 @@ function sbRegion(el) {
 }
 function sbNearFile(el) {
   // 提交控件通常在同一个 form 里，或与文件框同级/邻级。
+  // T19（F-R6-20）：不能把 <body>/<html> 当容器——body 的直接子节点（右下角浮标）
+  // 会把全站的文件框算成「邻近」，sharebeam 的 #sgBtn 就是这么被当成提交的。
+  // 另外 position:fixed 的浮标是视口级装饰，一律不算邻近。
   try {
+    const style = (window.getComputedStyle && el.nodeType === 1) ? window.getComputedStyle(el) : null;
+    if (style && style.position === 'fixed') return false;
     const form = el.closest && el.closest('form');
-    if (form && form.querySelector('input[type=file]')) return true;
-    if (el.parentElement && el.parentElement.querySelector('input[type=file]')) return true;
-    const parent = el.parentElement;
-    if (parent && parent.parentElement && parent.parentElement.querySelector('input[type=file]')) return true;
+    if (form && form.querySelector('input[type="file"]')) return true;
+    let anc = el.parentElement;
+    for (let depth = 0; anc && depth < 2; depth++) {
+      if (anc.querySelector && anc.querySelector('input[type="file"]')) {
+        if (anc !== document.body && anc !== document.documentElement) return true;
+        // body/html 要特殊对待：极简页面（文件框与按钮都是 body 直接子节点，
+        // 见测试 fixture /click.html）仍然成立；但「body 里深处的上传区」不算邻近，
+        // 否则页脚、右下角浮标都会变成 near_file（sharebeam 的 #sgBtn）。
+        if (anc.querySelector(':scope > input[type="file"]')) return true;
+        return false;
+      }
+      anc = anc.parentElement;
+    }
     return false;
   } catch (e) { return false; }
 }
@@ -391,6 +405,12 @@ function sbDescribe(el, root, shadowHost) {
     aria_haspopup: el.getAttribute('aria-haspopup') || '',
     aria_expanded: el.getAttribute('aria-expanded') || '',
     aria_pressed: el.getAttribute('aria-pressed') || '',
+    // T19（F-R6-21）：控件自身包含几个 file input。dropzone / picker 的容器
+    // （uploadzipfile 的 div[aria-label="Upload a ZIP file"]）会命中 >0，
+    // 它是「打开文件选择框」的本体，不是提交/启动按钮。
+    contains_file: (el.querySelectorAll ? el.querySelectorAll('input[type="file"]').length : 0),
+    // T19：视口浮标（客服/建议/主题切换）不是上传控件，留痕便于排查
+    fixed_position: !!((window.getComputedStyle && window.getComputedStyle(el).position === 'fixed')),
     tag_index: 0
   };
 }
@@ -1272,6 +1292,9 @@ def _to_control(raw: dict) -> ControlInfo:
             "aria_haspopup": str(raw.get("aria_haspopup") or ""),
             "aria_expanded": str(raw.get("aria_expanded") or ""),
             "aria_pressed": str(raw.get("aria_pressed") or ""),
+            # T19：控件自身含 file input（dropzone/picker 本体）与视口浮标
+            "contains_file": int(raw.get("contains_file") or 0),
+            "fixed_position": bool(raw.get("fixed_position", False)),
         },
     )
 
