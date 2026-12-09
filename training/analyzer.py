@@ -183,6 +183,9 @@ def planning_evidence(outcome: "PlanOutcome") -> dict:
         # T16：猜测型证据单独留痕（只进 note，不参与 level）
         "shadow_possible": bool(details.get("shadow_possible")),
         "email_channels": list(details.get("email_channels") or []),
+        # T17：提交按钮的文案是「还没选文件」提示，不是真动作名
+        "label_is_guard": bool(details.get("label_is_guard")),
+        "form_has_file": int(details.get("form_has_file") or 0),
     }
 
 
@@ -429,6 +432,69 @@ def _is_email_channel(candidate) -> bool:
     return bool(_EMAIL_RE.search(blob)) or any(word in blob for word in _EMAIL_CJK)
 
 
+#: T17：联系/反馈/订阅/登录类表单的文案。这些表单里也有 `<button type=submit>`
+#: 或「Send Message」，文案命中 submit 关键词，但提交的是**别的东西**。
+#: R6 批 6 实测：secureeu `#contactSubmit`「Send Message」、styloshare「Send Feedback」。
+_CONTACT_WORDS = (
+    "contact", "feedback", "message", "subscribe", "newsletter",
+    "login", "sign in", "signin", "sign up", "signup", "register",
+    "support", "report", "enquiry", "inquiry",
+    "联系", "反馈", "留言", "订阅", "登录", "注册", "支持", "举报", "投诉",
+)
+
+
+def _contact_text(candidate) -> str:
+    """文案 + 所属 form 的 id/action（form id 常直接叫 contactForm）。"""
+    control = candidate.control
+    return " ".join(
+        part for part in (
+            _consent_text(candidate),
+            str(control.extra.get("form_id") or ""),
+            str(control.extra.get("form_action") or ""),
+        ) if part
+    ).lower()
+
+
+def _is_contact_like(candidate) -> bool:
+    blob = _contact_text(candidate)
+    return any(word in blob for word in _CONTACT_WORDS)
+
+
+#: T17：守卫文案——按钮在「还没选文件」时显示提示语，选完才变成真动作。
+#: 这类按钮**不是**拒绝理由，只是记录时不能把提示语当控件名。
+_GUARD_RE = re.compile(
+    r"(?:select|choose|pick)\s+(?:a\s+|your\s+|the\s+)?files?\b"
+    r"|no\s+files?\s+(?:selected|chosen)"
+    r"|please\s+select",
+    re.I,
+)
+_GUARD_CJK = ("请先选择文件", "请选择文件", "未选择文件", "尚未选择文件", "先选文件")
+
+
+def _is_guard_label(text: str) -> bool:
+    value = (text or "").strip()
+    if not value:
+        return False
+    return bool(_GUARD_RE.search(value)) or any(word in value for word in _GUARD_CJK)
+
+
+def _submit_text(candidate) -> tuple[str, bool]:
+    """返回 (用于记录的文案, 是否守卫语)。
+
+    守卫语时改用 aria-label / value / name，避免把「Select a file first」当成按钮名；
+    实在没有替代文案才保留原文并置 ``label_is_guard=True``。
+    """
+    control = candidate.control
+    text = (control.text or "").strip()
+    if text and not _is_guard_label(text):
+        return text[:60], False
+    for alternative in (control.aria_label, control.value, control.name, control.id):
+        alt = (alternative or "").strip()
+        if alt and not _is_guard_label(alt):
+            return alt[:60], True
+    return (text or candidate.label or "")[:60], True
+
+
 #: T14 / T15 / T16：哪些文本说明「页面有一部分是工具读不到的」。
 #: 只认**正向失败证据**（协议 §2）：frame 求值失败、file input 报告了却没采到、
 #: 跨域 SecurityError、shadow 读取异常。`CLOSED_SHADOW_ROOT_POSSIBLE` 是
@@ -534,6 +600,18 @@ def _pick_submit(candidates: CandidateSet):
         # T16：邮件发送渠道不是上传提交（点了不生成链接）
         if _is_email_channel(candidate):
             continue
+        # T17：联系/反馈/订阅/登录类表单的 submit —— 提交的是别的东西
+        if _is_contact_like(candidate):
+            continue
+        # T17：表单归属。同一页可能有联系/反馈表单，它们的 submit 也长着
+        # `type=submit`；判据是「这个控件所属的 form 里有没有文件框」。
+        # 在 form 内：必须 form_has_file>0；不在 form 内：必须紧邻文件框。
+        form_has_file = int(control.extra.get("form_has_file") or 0)
+        if control.extra.get("in_form"):
+            if form_has_file <= 0:
+                continue
+        elif not control.extra.get("near_file"):
+            continue
         pool.append(candidate)
     if not pool:
         return None
@@ -590,6 +668,11 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
             continue
         # T16：邮件渠道同样不是「开始传输」
         if _is_email_channel(candidate):
+            continue
+        # T17：联系/反馈类表单的按钮不点；form 里没有文件框的也不点
+        if _is_contact_like(candidate):
+            continue
+        if control.extra.get("in_form") and int(control.extra.get("form_has_file") or 0) <= 0:
             continue
         hits = [word for word in _START_WORDS if word in text]
         if not hits:
@@ -752,11 +835,15 @@ def _rule_upload_steps(
                     details["appeared"] = submit.label
 
     if submit is not None:
+        submit_text, is_guard = _submit_text(submit)
         details.update(
             submit_strategy="submit",
             submit_selector=submit.selector,
-            submit_text=(submit.label or submit.control.text or "")[:60],
+            submit_text=submit_text,
+            form_has_file=int(submit.control.extra.get("form_has_file") or 0),
         )
+        if is_guard:
+            details["label_is_guard"] = True
     else:
         # F-08-03：「选择即上传」在真实站点上大面积不成立（R3：grosfichiers 要按
         # 「Poursuivre」、wdho 要按「Начать загрузку」）。这里补一次有界的启动点击：
@@ -764,11 +851,15 @@ def _rule_upload_steps(
         start_button = _pick_start_button(candidates, file_input)
         if start_button is not None:
             submit = start_button
+            start_text, start_guard = _submit_text(start_button)
             details.update(
                 submit_strategy="click_start",
                 submit_selector=start_button.selector,
-                submit_text=(start_button.label or start_button.control.text or "")[:60],
+                submit_text=start_text,
+                form_has_file=int(start_button.control.extra.get("form_has_file") or 0),
             )
+            if start_guard:
+                details["label_is_guard"] = True
         else:
             details.update(submit_strategy="none", submit_selector="", submit_text="")
             details["submit_missing"] = "NO_SUBMIT_CONTROL"
@@ -791,14 +882,17 @@ def _rule_upload_steps(
             note += "（文件选中后出现）"
         elif details.get("submit_strategy") == "click_start":
             note = "启动传输（未识别到独立提交控件，点一次启动按钮）"
+        display, _ = _submit_text(submit)
         steps.append(
             OperationStep(
                 step=0,
                 action="click",
-                control_name=(submit.label or submit.control.text or "提交上传")[:40],
+                control_name=display[:40],
                 selector=submit.selector,
                 selector_kind=submit.control.selector_kind,
                 frame=submit.frame,
+                # T17：执行期护栏据此复核「表单里确实有文件框」，不满足就不点
+                params={"submit_guard": True},
                 expected=_submit_condition(candidates),
                 timeout_ms=30000,
                 note=note,

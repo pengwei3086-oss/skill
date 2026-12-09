@@ -1658,6 +1658,92 @@ def _verify_expected(
     session.wait_for(condition, timeout_ms=timeout, frame=frame)
 
 
+#: T17：执行期复核「这个提交按钮确实属于含文件框的表单」。
+#: 规划期的 form_has_file 是快照时刻的；执行期页面可能已变（表单重渲染、
+#: 按钮被换、SPA 路由切换），R7 要求点击前再确认一次，不满足就不点。
+_JS_SUBMIT_FORM = r"""(el) => {
+  const form = el.closest && el.closest('form');
+  const files = Array.from(document.querySelectorAll('input[type="file"]'));
+  if (form) {
+    return {
+      has_form: true,
+      form_has_file: form.querySelectorAll('input[type="file"]').length,
+      form_id: form.id || '',
+      form_action: form.getAttribute('action') || ''
+    };
+  }
+  let near = false;
+  try {
+    const r = el.getBoundingClientRect();
+    for (const f of files) {
+      const fr = f.getBoundingClientRect();
+      if (Math.abs(r.top - fr.top) < 300 && Math.abs(r.left - fr.left) < 600) { near = true; break; }
+    }
+  } catch (e) { /* 布局取不到就当不邻近，走拒点 */ }
+  return {has_form: false, form_has_file: 0, near_file: near};
+}"""
+
+
+def check_submit_form(session, selector: str, frame: str = "") -> dict:
+    """返回 ``{found, has_form, form_has_file, form_id, form_action, near_file?}``。
+
+    ``found=False`` 且没有 ``error`` 表示控件当前不在页面上——交给正常点击去报
+    LOCATOR_NOT_FOUND，不在这里抢答。
+    """
+    try:
+        target = session._frame_by_path(frame) if frame else session.page
+        locator = target.locator(selector).first
+        if locator.count() == 0:
+            return {"found": False}
+        data = dict(locator.evaluate(_JS_SUBMIT_FORM) or {})
+        data["found"] = True
+        return data
+    except Exception as exc:  # noqa: BLE001 - 无法复核也要给出明确结论
+        return {"found": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _submit_form_ok(result: dict) -> bool:
+    if result.get("has_form"):
+        return int(result.get("form_has_file") or 0) > 0
+    return bool(result.get("near_file"))
+
+
+def _submit_form_error(result: dict, selector: str) -> Exception:
+    if result.get("error"):
+        detail = f"无法复核表单归属：{result['error']}"
+    elif result.get("has_form"):
+        detail = f"所属表单（id={result.get('form_id') or '-'}）里有 0 个文件输入框"
+    else:
+        detail = "控件不在任何表单内，也不紧邻文件输入框"
+    err = TrainingError(
+        f"提交控件 {selector} 与文件上传表单不匹配（{detail}），已停止执行，未点击",
+        "计划里的提交按钮不属于含文件框的表单（可能是联系/反馈表单）；R7 护栏拒绝点击",
+    )
+    err.code = "SUBMIT_FORM_MISMATCH"   # type: ignore[attr-defined]
+    return err
+
+
+def _is_submit_click(step) -> bool:
+    """提交/启动按钮的 click 步骤：新计划带 ``submit_guard``，老计划看 note 前缀。"""
+    if step.action != "click":
+        return False
+    if (step.params or {}).get("submit_guard"):
+        return True
+    note = step.note or ""
+    return note.startswith("提交上传") or note.startswith("启动传输")
+
+
+def _guard_submit_form(session, step) -> None:
+    """R7：点击前复核表单归属；不满足直接抛 SUBMIT_FORM_MISMATCH（不点）。"""
+    result = check_submit_form(session, step.selector, step.frame)
+    if not result.get("found"):
+        if result.get("error"):
+            raise _submit_form_error(result, step.selector)
+        return  # 控件不在 → 让正常点击报 LOCATOR_NOT_FOUND
+    if not _submit_form_ok(result):
+        raise _submit_form_error(result, step.selector)
+
+
 def _dispatch_step(
     step: OperationStep,
     resolved: str,
@@ -1679,6 +1765,9 @@ def _dispatch_step(
              frame=step.frame, timeout_ms=timeout)
         return
     if action in ("fill", "click", "select"):
+        # T17：提交/启动点击前，先确认它确实属于含文件框的表单（R7 护栏）
+        if action == "click" and _is_submit_click(step):
+            _guard_submit_form(session, step)
         kwargs = {"selector": step.selector, "value": resolved, "frame": step.frame,
                   "timeout_ms": timeout}
         _act(session, action, **kwargs)

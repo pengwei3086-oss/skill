@@ -355,6 +355,25 @@ function sbDescribe(el, root, shadowHost) {
     in_form: !!(el.closest && el.closest('form')),
     near_file: sbNearFile(el),
     in_dialog: sbInDialog(el),
+    // T17：表单归属——同一页可能有联系/反馈表单，它们的 submit 不是上传提交。
+    // 这里把「所属 form 里有几个 file input」一并采回来，规划期与执行期共用。
+    form_has_file: (function () {
+      const f = el.closest && el.closest('form');
+      return f ? f.querySelectorAll('input[type="file"]').length : 0;
+    })(),
+    form_id: (function () {
+      const f = el.closest && el.closest('form');
+      return f ? (f.id || '') : '';
+    })(),
+    form_action: (function () {
+      const f = el.closest && el.closest('form');
+      return f ? (f.getAttribute('action') || '') : '';
+    })(),
+    form_index: (function () {
+      const f = el.closest && el.closest('form');
+      if (!f) return -1;
+      return Array.prototype.indexOf.call(document.querySelectorAll('form'), f);
+    })(),
     // T14：菜单/侧栏/模式开关的语义线索——这类控件文案里常带 upload/send，
     // 但点下去只会展开菜单或切模式，不是提交（file.kiwi 的 #upload-more-trigger 就是）。
     role: (el.getAttribute('role') || '').toLowerCase(),
@@ -1232,6 +1251,11 @@ def _to_control(raw: dict) -> ControlInfo:
             "in_form": bool(raw.get("in_form", False)),
             "near_file": bool(raw.get("near_file", False)),
             "in_dialog": bool(raw.get("in_dialog", False)),
+            # T17：表单归属（见 analyzer._pick_submit）
+            "form_has_file": int(raw.get("form_has_file") or 0),
+            "form_id": str(raw.get("form_id") or ""),
+            "form_action": str(raw.get("form_action") or ""),
+            "form_index": int(raw.get("form_index") if raw.get("form_index") is not None else -1),
             # T14：菜单/开关语义（见 analyzer._is_menu_like）
             "role": str(raw.get("role") or "").lower(),
             "aria_haspopup": str(raw.get("aria_haspopup") or ""),

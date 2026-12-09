@@ -56,6 +56,7 @@ ERROR_CODES = (
     "NO_UPLOAD_ENTRY",
     "TOOL_FRAME_ERROR",   # T14：读不到内嵌 iframe（工具受限，不是站点无入口）
     "TOOL_DOM_UNREADABLE",  # T15：closed shadow root / 跨域区域读不到（同上）
+    "SUBMIT_FORM_MISMATCH",  # T17：提交按钮不属于含文件框的表单（R7 护栏）
     "NO_DOWNLOAD_ENTRY",
     "LINK_NOT_FOUND",
     "SHARE_LINK_NOT_VERIFIED",
@@ -103,7 +104,7 @@ ACTION_PARAMS: dict[str, tuple[str, ...]] = {
     "navigate": (),
     "upload_file": ("multiple",),
     "fill": (),
-    "click": (),
+    "click": ("submit_guard",),
     "select": (),
     "check": ("desired",),
     "wait": (),
