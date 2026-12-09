@@ -54,6 +54,7 @@ RUN_STATUSES = ("pending", "running", "succeeded", "failed", "blocked", "skipped
 #: 错误码：失败原因单独记录，不塞进状态字段
 ERROR_CODES = (
     "NO_UPLOAD_ENTRY",
+    "TOOL_FRAME_ERROR",   # T14：读不到内嵌 iframe（工具受限，不是站点无入口）
     "NO_DOWNLOAD_ENTRY",
     "LINK_NOT_FOUND",
     "SHARE_LINK_NOT_VERIFIED",

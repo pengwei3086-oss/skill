@@ -342,6 +342,41 @@ def _is_consent(candidate) -> bool:
     return any(word in _consent_text(candidate) for word in _CONSENT_WORDS)
 
 
+#: T14：菜单/侧栏/模式开关的文案与属性特征。
+#: 这类控件的文案里经常带 upload/send/share（"More upload actions"、"Encrypted Upload"），
+#: 所以会先被分到 submit 角色；但点下去只展开菜单或切换模式，不会提交。
+#: R6 批 3 实测：file.kiwi `#upload-more-trigger`、fileshot.io `#modeUpload`。
+_MENU_WORDS = (
+    "menu", "options", "more", "actions", "mode", "encrypted",
+    "settings", "manage",
+    "菜单", "更多", "选项", "设置", "管理", "模式",
+)
+#: 角色语义：菜单项/开关/下拉，不是「动作按钮」
+_MENU_ROLES = frozenset({"menu", "menuitem", "menubar", "switch", "tab", "combobox"})
+
+
+def _is_menu_like(candidate) -> bool:
+    """T14：是不是「展开菜单 / 切模式 / 打开设置」这类控件。
+
+    判据三选一即排除：
+    1. `role` 是 menu/menuitem/menubar/switch/tab/combobox；
+    2. 带 `aria-haspopup` / `aria-expanded` / `aria-pressed`（下拉、可展开、可按下）；
+    3. 文案或 id/name 里出现菜单词（menu/options/more/actions/mode/encrypted/settings/manage）。
+
+    第 3 条用**子串**而不是分词：`#modeUpload` 小写后是 `modeupload`，分词切不开。
+    """
+    control = candidate.control
+    role = str(control.extra.get("role") or "").lower().strip()
+    if role in _MENU_ROLES:
+        return True
+    for marker in ("aria_haspopup", "aria_expanded", "aria_pressed"):
+        value = str(control.extra.get(marker) or "").strip().lower()
+        if value and value != "false":
+            return True
+    blob = _consent_text(candidate)  # label / text / aria / id / name，均已小写
+    return any(word in blob for word in _MENU_WORDS)
+
+
 def _pick_submit(candidates: CandidateSet):
     """挑提交按钮。
 
@@ -372,6 +407,10 @@ def _pick_submit(candidates: CandidateSet):
         if control.extra.get("in_dialog"):
             continue
         if _is_consent(candidate):
+            continue
+        # T14：菜单/更多操作/模式开关（"More upload actions"、"Encrypted Upload"）
+        # 文案带 upload 但点了只展开菜单或切模式，不是提交。
+        if _is_menu_like(candidate):
             continue
         pool.append(candidate)
     if not pool:
@@ -420,6 +459,9 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
             continue
         # F-08-05 / T13c：同意类控件连 id/name 一起看（rgpd_ok_btn 的文案只有 Continue）
         if _is_consent(candidate):
+            continue
+        # T14：菜单/开关不点（"More upload actions" 这类文案也命中 start 词）
+        if _is_menu_like(candidate):
             continue
         hits = [word for word in _START_WORDS if word in text]
         if not hits:
@@ -974,8 +1016,21 @@ def plan_upload(
         candidates, session=session, test_file=test_file, explore=explore
     )
     outcome.details.update(details)
+    # T14：把「读不到 frame」和「真的没有上传入口」分开。
+    # R6 批 3 的 everytransfer.com：页面里有 iframe >> iframe，Playwright 读不到内部控件，
+    # 旧逻辑一律记 NO_UPLOAD_ENTRY / L0，等于把**工具受限**算成**站点没有入口**。
+    frame_errors = [
+        str(item) for item in (getattr(final_snapshot, "unsupported", None) or [])
+        if "FRAME_EVALUATE_FAILED" in str(item) or "无法读取" in str(item)
+    ]
+    if frame_errors:
+        outcome.details["frame_errors"] = frame_errors
     if not rule_steps:
-        outcome.skip_reason = skip_reason
+        # 只有「页面上确实没有文件框、且没有任何 frame 读取失败」才是纯净的 NO_UPLOAD_ENTRY
+        if skip_reason == "NO_UPLOAD_ENTRY" and frame_errors:
+            outcome.skip_reason = "TOOL_FRAME_ERROR"
+        else:
+            outcome.skip_reason = skip_reason
         return outcome
 
     seq = _assemble("upload", site_url, domain, prefix + rule_steps, source="rule")

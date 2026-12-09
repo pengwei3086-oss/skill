@@ -355,6 +355,12 @@ function sbDescribe(el, root, shadowHost) {
     in_form: !!(el.closest && el.closest('form')),
     near_file: sbNearFile(el),
     in_dialog: sbInDialog(el),
+    // T14：菜单/侧栏/模式开关的语义线索——这类控件文案里常带 upload/send，
+    // 但点下去只会展开菜单或切模式，不是提交（file.kiwi 的 #upload-more-trigger 就是）。
+    role: (el.getAttribute('role') || '').toLowerCase(),
+    aria_haspopup: el.getAttribute('aria-haspopup') || '',
+    aria_expanded: el.getAttribute('aria-expanded') || '',
+    aria_pressed: el.getAttribute('aria-pressed') || '',
     tag_index: 0
   };
 }
@@ -1226,6 +1232,11 @@ def _to_control(raw: dict) -> ControlInfo:
             "in_form": bool(raw.get("in_form", False)),
             "near_file": bool(raw.get("near_file", False)),
             "in_dialog": bool(raw.get("in_dialog", False)),
+            # T14：菜单/开关语义（见 analyzer._is_menu_like）
+            "role": str(raw.get("role") or "").lower(),
+            "aria_haspopup": str(raw.get("aria_haspopup") or ""),
+            "aria_expanded": str(raw.get("aria_expanded") or ""),
+            "aria_pressed": str(raw.get("aria_pressed") or ""),
         },
     )
 

@@ -242,6 +242,10 @@ def _persist_outcome(store, service_id: str, outcome, plans_dir: Path) -> dict:
             info["error"] = outcome.rule_error
         elif outcome.skip_reason == "NO_UPLOAD_ENTRY":
             info["error_code"] = "NO_UPLOAD_ENTRY"
+        elif outcome.skip_reason == "TOOL_FRAME_ERROR":
+            # T14：读不到内嵌 iframe 是工具侧受限，不能记成"站点没有上传入口"
+            info["error_code"] = "TOOL_FRAME_ERROR"
+            info["error"] = "工具无法读取内嵌 iframe，内部控件未纳入观察"
         return info
 
     info["steps"] = len(seq.steps)
@@ -370,6 +374,14 @@ def train_one(manager, service: dict, plans_dir: Path, store,
                 result["error"] = "未识别到文件上传入口；" + "；".join(snapshot.unsupported[:2])
             else:
                 result["error"] = "未识别到文件上传入口（可能非直传服务或页面为动态加载）"
+        elif up.skip_reason == "TOOL_FRAME_ERROR":
+            # T14：iframe 读不到 → 工具侧失败（TOOL），不是站点没有入口（L0）
+            result["status"] = "failed"
+            result["error_code"] = "TOOL_FRAME_ERROR"
+            frames = (up.details or {}).get("frame_errors") or snapshot.unsupported or []
+            result["error"] = "工具无法读取内嵌 iframe，内部控件未纳入观察" + (
+                "；" + "；".join(str(item) for item in frames[:2]) if frames else ""
+            )
         else:
             result["status"] = "invalid_plan"
             result["error_code"] = "INVALID_PLAN"

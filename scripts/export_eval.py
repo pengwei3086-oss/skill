@@ -29,7 +29,8 @@ level 推导（显式 ``detail.level`` / ``item.level`` 优先）：
 | 分享页校验通过（``share_verified`` 或 ``link_state=ok``） | ``L2+`` |
 | 上传完成但链接未通过/已失效 | ``L2`` |
 | 工具侧失败（定位器/规划/取链/超时） | ``TOOL`` |
-| 未识别上传入口 | ``L0`` |
+| 未识别上传入口，**且没有任何 frame 读不到** | ``L0`` |
+| 未识别上传入口，但页面有 `FRAME_EVALUATE_FAILED`（T14） | ``TOOL`` |
 | 只有计划、未上传 | ``L1`` |
 
 ``L3-F``（上传 + 无 Cookie 独立取回 + 哈希一致，如 uploadf）**不自动推导**：
@@ -70,6 +71,7 @@ REASONS = frozenset({
     "NOT_EXECUTED",
     # 入口/计划
     "NO_UPLOAD_ENTRY", "NO_SUBMIT_CONTROL", "PLAN_FAILED", "INVALID_PLAN",
+    "TOOL_FRAME_ERROR",
     "RULE_PLAN_INVALID", "UNSUPPORTED_PLAN",
     # 执行
     "LOCATOR_NOT_FOUND", "LOCATOR_AMBIGUOUS", "EXECUTION_ERROR", "EXECUTION_FAILED",
@@ -92,6 +94,7 @@ REASONS = frozenset({
 BLOCKED_CODES = {"AUTH_REQUIRED", "CAPTCHA_REQUIRED", "PAYMENT_REQUIRED"}
 ENV_CODES = {"ENV_FLAKY", "NETWORK_ERROR", "SHARE_LINK_UNREACHABLE"}
 TOOL_CODES = {
+    "TOOL_FRAME_ERROR",
     "LOCATOR_NOT_FOUND", "LOCATOR_AMBIGUOUS", "INVALID_PLAN", "RULE_PLAN_INVALID",
     "NO_SUBMIT_CONTROL", "MISSING_VARIABLE", "MISSING_ARTIFACT", "TIMEOUT",
     "LINK_NOT_FOUND", "EXECUTION_ERROR", "EXECUTION_FAILED", "UNSUPPORTED_PLAN",
@@ -228,12 +231,33 @@ def _short_evidence(
     return "", True
 
 
+def _frame_error_text(item: dict, result: dict) -> str:
+    """T14：把「frame 读不到」的痕迹拼起来（新数据的 code、老数据的 error 文案）。
+
+    R6 批 3 的 `everytransfer.com` 在旧逻辑下是 `status=blocked` + `NO_UPLOAD_ENTRY`，
+    「读不到 iframe」只写在 error 文案里。重导历史批次时不能靠 code 判断，只能看文案。
+    """
+    detail = item.get("detail") or {}
+    parts = [str(item.get("error") or ""), str(detail.get("note") or ""),
+             str(result.get("error") or ""), str(result.get("error_message") or "")]
+    parts += [str(x) for x in (detail.get("frame_errors") or [])]
+    return " ".join(part for part in parts if part)
+
+
+def _has_frame_error(item: dict, result: dict) -> bool:
+    text = _frame_error_text(item, result)
+    return "FRAME_EVALUATE_FAILED" in text or "无法读取" in text
+
+
 def _derive_reason(item: dict, result: dict) -> str:
     detail = item.get("detail") or {}
     explicit = str(detail.get("reason") or "").upper()
     if explicit:
         return explicit
     code = str(item.get("error_code") or result.get("error_code") or "").upper()
+    if code == "NO_UPLOAD_ENTRY" and _has_frame_error(item, result):
+        # T14：这个「没有入口」是读不到 iframe 造成的，按工具侧失败记
+        return "TOOL_FRAME_ERROR"
     if code:
         return code
     status = str(item.get("status") or result.get("status") or "").lower()
@@ -266,8 +290,10 @@ def _derive_level(item: dict, result: dict, batch_mode: str) -> str:
     # 注意：计划阶段「没有上传入口」在批次里也记成 status=blocked，
     # 但那不是站点要求身份/人机/付费（BLOCKED 的定义），只是没识别到入口。
     # 所以先按错误码落 L0，别让 status=blocked 一锅端成 BLOCKED。
+    # T14：只有**纯净的** NO_UPLOAD_ENTRY 才落 L0；页面上有 frame 读不到时，
+    # 「没入口」是工具受限的后果，记 TOOL（R6 批 3 的 everytransfer.com）。
     if code == "NO_UPLOAD_ENTRY":
-        return "L0"
+        return "TOOL" if _has_frame_error(item, result) else "L0"
     if _hash_matched(result):
         return "L3-D" if batch_mode in ("replay", "replay_upload") else "L3-T"
     if result.get("share_verified") or probe.get("link_state") == "ok":
