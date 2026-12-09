@@ -37,7 +37,8 @@ KEYWORDS: dict[str, tuple[str, ...]] = {
         "upload", "choose file", "browse", "add file", "select file",
         "上传", "上傳", "选择文件", "選擇檔案", "添加文件",
         "загрузить", "загрузка", "выберите файл", "отправить файл",
-        "رفع", "تحميل ملف", "اختر ملف",
+        "رفع", "تحميل ملف", "اختر ملف", "أضف ملفات", "رفع ملفات",
+        "بارگذاری", "آپلود", "افزودن فایل", "انتخاب فایل",
         "téléverser", "envoyer un fichier", "choisir un fichier",
         "subir", "cargar archivo", "elegir archivo", "enviar archivo",
         "hochladen", "datei auswählen", "carica file",
@@ -53,6 +54,9 @@ KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
     "submit": (
         "submit", "send", "share", "start upload", "confirm", "continue",
+        # T18：`#send-btn` 的默认文案是「Launch transfer」——"transfer" 本身不在 submit 组，
+        # 只加这一条短语（不单放 "launch"，避免命中 "Launch app" 这类营销按钮）。
+        "launch transfer",
         "提交", "发送", "分享", "确定", "继续",
         "отправить", "поделиться", "продолжить",
         "إرسال", "مشاركة", "متابعة",
@@ -82,7 +86,8 @@ KEYWORDS: dict[str, tuple[str, ...]] = {
         "file", "files", "upload", "download", "share", "transfer", "send",
         "文件", "上传", "下载", "分享", "传输",
         "файл", "файлы", "загрузить", "скачать", "обмен",
-        "ملف", "ملفات", "رفع", "تحميل", "مشاركة",
+        "ملف", "ملفات", "رفع", "تحميل", "مشاركة", "أضف", "ارفع", "إرسال",
+        "فایل", "فایل‌ها", "افزودن", "ارسال", "بارگذاری",
         "fichier", "fichiers", "téléverser", "télécharger", "partage",
         "archivo", "archivos", "subir", "descargar", "compartir",
         "datei", "dateien", "hochladen", "herunterladen",

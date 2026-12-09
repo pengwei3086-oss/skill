@@ -186,6 +186,14 @@ def planning_evidence(outcome: "PlanOutcome") -> dict:
         # T17：提交按钮的文案是「还没选文件」提示，不是真动作名
         "label_is_guard": bool(details.get("label_is_guard")),
         "form_has_file": int(details.get("form_has_file") or 0),
+        # T18：计划时刻提交按钮就是 disabled（执行器会等它启用）
+        "submit_disabled_at_plan": bool(details.get("submit_disabled_at_plan")),
+        # T18：文件框总数 / 可见数；隐藏框可用，不能据此判「没有入口」
+        "file_inputs_total": int(details.get("file_inputs_total") or 0),
+        "file_inputs_visible": int(details.get("file_inputs_visible") or 0),
+        "file_input_hidden": bool(details.get("file_input_hidden")),
+        # T18：L0 只是「这次没观察到入口」，不是「站点不支持」
+        "entry_unobserved": bool(details.get("entry_unobserved")),
     }
 
 
@@ -250,10 +258,18 @@ class Planner:
 # 规则：条件与目标选择
 # --------------------------------------------------------------------------- #
 def _entry_condition(candidates: CandidateSet, snapshot: PageSnapshot) -> Condition:
-    """打开页面后的可判定条件：优先等文件框/上传下载入口出现，退化为 URL 匹配。"""
+    """打开页面后的可判定条件：优先等文件框/上传下载入口出现，退化为 URL 匹配。
+
+    T18：只有**隐藏**文件框时不能等 ``element_visible``（永远等不到）。改等
+    ``element_hidden``——它在语义上等价于「元素已挂载即可」，正好覆盖
+    `<input type="file" hidden>` 这种先挂载、后由 JS 展开的站点（up6.cc / transfernode）。
+    """
     file_input = next((c for c in candidates.file_inputs() if c.control.visible), None)
     if file_input:
         return Condition("element_visible", target=file_input.selector, timeout_ms=15000)
+    hidden_input = next((c for c in candidates.file_inputs()), None)
+    if hidden_input:
+        return Condition("element_hidden", target=hidden_input.selector, timeout_ms=15000)
     trigger = candidates.best("upload_trigger", "download_trigger", "submit")
     if trigger:
         return Condition("element_visible", target=trigger.selector, timeout_ms=15000)
@@ -280,15 +296,22 @@ _ENTRY_ACTION_WORDS = (
     "envoy", "partag", "télécharg", "telecharg", "fichier",
     "cargar", "compartir", "enviar", "archivo",
     "yükle", "gönder", "datei", "hochladen",
-    "اختر", "ارفع", "مشاركة",
+    "اختر", "ارفع", "مشاركة", "أضف", "ملفات", "إرسال",
+    "افزودن", "بارگذاری", "ارسال", "فایل",
 )
 
 #: 这些文案的控件是「打开文件选择框」，不是提交按钮，不能当提交步骤
+#: T18：加上复数与阿语/波斯语——`#pick-btn` 的文案只有 `+`，语义全在 `aria-label="Add files"`。
 _FILE_PICKER_WORDS = (
-    "select file", "choose file", "browse", "add file",
-    "选择文件", "選擇檔案", "выберите файл", "выбрать файл",
-    "choisir un fichier", "elegir archivo", "seleccionar archivo",
-    "datei auswählen", "اختر ملف", "seleziona file",
+    "select file", "choose file", "choose files", "browse",
+    "add file", "add files", "pick file", "pick files", "add more file",
+    "选择文件", "選擇檔案", "添加文件", "添加檔案", "添加更多文件",
+    "выберите файл", "выбрать файл", "добавить файл",
+    "choisir un fichier", "ajouter un fichier",
+    "elegir archivo", "seleccionar archivo", "añadir archivo",
+    "datei auswählen", "datei hinzufügen", "seleziona file", "aggiungi file",
+    "اختر ملف", "اختر ملفات", "أضف ملفات", "إضافة ملفات", "افتح",
+    "افزودن فایل", "انتخاب فایل", "افزودن فایل‌ها",
 )
 
 
@@ -297,15 +320,30 @@ def _is_file_picker(text: str) -> bool:
     return any(word in lowered for word in _FILE_PICKER_WORDS)
 
 
+def _picker_blob(candidate) -> str:
+    """T18：判断「是不是文件选择器」要看**合并串**，不能只看 label。
+
+    `Candidate.label` 取 ``text or aria_label or ...``，而 `#pick-btn` 的 text 是 `+`、
+    语义在 ``aria-label="Add files"`` 里——只比 label 就会漏（R6 批 7 的 F-R6-14）。
+    """
+    control = candidate.control
+    return " ".join(
+        part
+        for part in (control.text, control.aria_label, control.label, control.name, control.id)
+        if part
+    ).lower()
+
+
 #: F-08-03：没有独立提交控件时，允许点一次「启动传输」——文案必须像这个意思
 _START_WORDS = (
-    "start", "send", "upload", "transfer", "share",
+    "start", "send", "upload", "transfer", "share", "launch transfer", "launch",
     "poursuivre", "démarrer", "demarrer", "commencer", "lancer", "envoyer", "partager",
     "начать", "загрузить", "отправить", "продолжить",
     "empezar", "iniciar", "subir", "enviar", "compartir",
     "hochladen", "senden", "übertragen",
     "başlat", "yükle", "gönder",
-    "ابدأ", "ارفع", "مشاركة",
+    "ابدأ", "ارفع", "مشاركة", "إرسال", "أضف ملفات",
+    "بارگذاری", "ارسال", "آپلود",
     "开始上传", "开始", "上传", "发送", "分享", "继续", "下一步",
 )
 
@@ -578,7 +616,7 @@ def _pick_submit(candidates: CandidateSet):
         if "submit" not in roles:
             if control.control_type != "button" or _is_navigation_like(candidate):
                 continue
-        if _is_file_picker(candidate.label):
+        if _is_file_picker(_picker_blob(candidate)):
             continue
         if _in_chrome(candidate):
             continue
@@ -655,7 +693,7 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
             part for part in (candidate.label, control.text, control.aria_label, control.name)
             if part
         ).lower()
-        if not text.strip() or _is_file_picker(text):
+        if not text.strip() or _is_file_picker(_picker_blob(candidate)):
             continue
         # F-08-05 / T13c：同意类控件连 id/name 一起看（rgpd_ok_btn 的文案只有 Continue）
         if _is_consent(candidate):
@@ -792,6 +830,10 @@ def _rule_upload_steps(
     # F-08-01：多个文件框时优先选带 name/aria 的那个——它的 selector 跨加载稳定，
     # 而「第一个文件框」很可能只有随机 id，只能靠 nth-of-type 兜底。
     unique_inputs = [c for c in candidates.file_inputs() if c.control.unique]
+    # T18：隐藏的文件框也能 set_input_files（Playwright 不要求可见），
+    # 但优先选可见的那个——可见框通常才是站点真正绑定的输入。
+    visible_inputs = [c for c in unique_inputs if c.control.visible]
+    unique_inputs = visible_inputs or unique_inputs
     file_input = next(
         (c for c in unique_inputs if (c.control.name or c.control.aria_label)), None
     ) or (unique_inputs[0] if unique_inputs else None)
@@ -841,6 +883,9 @@ def _rule_upload_steps(
             submit_selector=submit.selector,
             submit_text=submit_text,
             form_has_file=int(submit.control.extra.get("form_has_file") or 0),
+            # T18：提交按钮在计划时刻是 disabled（transfernode 的 `#send-btn` 要选完文件
+            # 才启用）。**照样规划**，由执行器点前等它变可用；等不到才报 SUBMIT_CONTROL_DISABLED。
+            submit_disabled_at_plan=bool(submit.control.disabled),
         )
         if is_guard:
             details["label_is_guard"] = True
@@ -1266,8 +1311,20 @@ def plan_upload(
         outcome.details["shadow_hints"] = shadow_hints[:2]
     if frame_errors:
         outcome.details["frame_errors"] = frame_errors
+    # T18：文件框计数（含 hidden）与「入口未观察到」标记。
+    # `set_input_files` 对隐藏文件框同样有效，所以「可见 0 个」不等于「没有入口」。
+    total_inputs = int(getattr(final_snapshot, "file_inputs_total", 0) or 0)
+    visible_inputs = int(getattr(final_snapshot, "file_inputs_visible", 0) or 0)
+    outcome.details["file_inputs_total"] = total_inputs
+    outcome.details["file_inputs_visible"] = visible_inputs
+    if rule_steps and total_inputs and not visible_inputs:
+        outcome.details["file_input_hidden"] = True
     if not rule_steps:
         # 只有「页面上确实没有文件框、且没有任何真实读取失败」才是纯净的 NO_UPLOAD_ENTRY
+        if skip_reason == "NO_UPLOAD_ENTRY":
+            # T18：L0 的语义是「这次没观察到入口」，不是「站点没有上传入口」。
+            # 报告里必须能区分这两种读法，所以显式打标。
+            outcome.details["entry_unobserved"] = total_inputs == 0
         if skip_reason == "NO_UPLOAD_ENTRY" and unreadable:
             outcome.skip_reason = "TOOL_FRAME_ERROR" if frame_errors else "TOOL_DOM_UNREADABLE"
         else:

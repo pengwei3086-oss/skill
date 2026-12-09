@@ -1744,6 +1744,54 @@ def _guard_submit_form(session, step) -> None:
         raise _submit_form_error(result, step.selector)
 
 
+#: T18：提交按钮常见「选文件前 disabled」，这是正常的就绪门，不是错误。
+#: 规划期会记 ``submit_disabled_at_plan=true``，执行期点前等它启用，等不到才停站。
+_JS_SUBMIT_ENABLED = r"""(el) => ({
+  enabled: !(el.disabled || el.getAttribute('aria-disabled') === 'true'),
+  has_disabled_attr: el.hasAttribute('disabled')
+})"""
+
+#: 点前等待提交按钮启用的上限。超过就判 SUBMIT_CONTROL_DISABLED，不点、不重试。
+SUBMIT_ENABLED_WAIT_MS = 3000
+
+
+def check_submit_enabled(session, selector: str, frame: str = "") -> dict:
+    """返回 ``{found, enabled, has_disabled_attr}``；``found=False`` 表示控件当前不在。"""
+    try:
+        target = session._frame_by_path(frame) if frame else session.page
+        locator = target.locator(selector).first
+        if locator.count() == 0:
+            return {"found": False}
+        data = dict(locator.evaluate(_JS_SUBMIT_ENABLED) or {})
+        data["found"] = True
+        return data
+    except Exception as exc:  # noqa: BLE001 - 查不到就交给正常点击去报错
+        return {"found": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _submit_disabled_error(selector: str, waited_ms: int) -> Exception:
+    err = TrainingError(
+        f"提交控件 {selector} 在等待 {waited_ms}ms 后仍是 disabled，已停止执行，未点击",
+        "提交按钮要选完文件才启用；若一直不可用，说明前一步的文件没有被页面接受（或表单结构已变）",
+    )
+    err.code = "SUBMIT_CONTROL_DISABLED"   # type: ignore[attr-defined]
+    return err
+
+
+def _guard_submit_enabled(session, step) -> None:
+    """T18：点前等提交按钮启用（≤3s）；仍禁用 → SUBMIT_CONTROL_DISABLED（停站、不重试）。"""
+    deadline = time.time() + SUBMIT_ENABLED_WAIT_MS / 1000.0
+    while True:
+        state = check_submit_enabled(session, step.selector, step.frame)
+        if not state.get("found"):
+            return  # 控件不在 → 让正常点击报 LOCATOR_NOT_FOUND
+        if state.get("enabled"):
+            return
+        if time.time() >= deadline:
+            raise _submit_disabled_error(step.selector, SUBMIT_ENABLED_WAIT_MS)
+        session.page.wait_for_timeout(150)
+
+
 def _dispatch_step(
     step: OperationStep,
     resolved: str,
@@ -1767,6 +1815,8 @@ def _dispatch_step(
     if action in ("fill", "click", "select"):
         # T17：提交/启动点击前，先确认它确实属于含文件框的表单（R7 护栏）
         if action == "click" and _is_submit_click(step):
+            # T18：先等它从 disabled 变可用（选完文件才启用是常态），再核表单归属
+            _guard_submit_enabled(session, step)
             _guard_submit_form(session, step)
         kwargs = {"selector": step.selector, "value": resolved, "frame": step.frame,
                   "timeout_ms": timeout}

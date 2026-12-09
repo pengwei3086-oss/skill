@@ -137,6 +137,17 @@ class PageSnapshot:
     def file_inputs(self) -> list[ControlInfo]:
         return self.controls_of("file_input")
 
+    #: T18：文件框总数（含 ``hidden`` / ``display:none``）与其中可见的数量。
+    #: ``set_input_files`` 对隐藏文件框同样有效，所以「看不见」不等于「不能上传」——
+    #: 旧逻辑只数可见框，会把 up6.cc 这种「入口按钮 hidden、文件框待 JS 展开」判成无入口。
+    @property
+    def file_inputs_total(self) -> int:
+        return len(self.file_inputs)
+
+    @property
+    def file_inputs_visible(self) -> int:
+        return sum(1 for c in self.file_inputs if c.visible)
+
     def fingerprint(self) -> tuple:
         """用于判断页面是否发生变化（进度检测）。"""
         return (self.url, self.title, len(self.controls))

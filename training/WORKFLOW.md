@@ -2,7 +2,7 @@
 
 统一入口是 `python -m training.workflow`，从项目根目录运行。所有模式生成独立结果目录及 `workflow.json`、`workflow.md`；验收失败以非零退出码返回，并保留每个阶段的日志。
 
-历史结论见 [验收报告](验收报告_2026-12-04.md)，逐项修复见 [FIXES_T01](../docs/FIXES_T01.md)…[FIXES_T05](../docs/FIXES_T05.md)、[FIXES_T07](../docs/FIXES_T07.md) 与 [FIXES_T06](../docs/FIXES_T06.md)。T13 完成后，`acceptance` 默认跑 23 组自测（230 项）、独立契约 12 项、工作流自测 6 项，三项计数写入 `workflow.json` 的 `test_totals` 并与发布分母核对。F12/F13 已修，但大文件仍受 64MB 默认上限约束、只按小探针实测。
+历史结论见 [验收报告](验收报告_2026-12-04.md)，逐项修复见 [FIXES_T01](../docs/FIXES_T01.md)…[FIXES_T05](../docs/FIXES_T05.md)、[FIXES_T07](../docs/FIXES_T07.md) 与 [FIXES_T06](../docs/FIXES_T06.md)。T13 完成后，`acceptance` 默认跑 24 组自测（236 项）、独立契约 12 项、工作流自测 6 项，三项计数写入 `workflow.json` 的 `test_totals` 并与发布分母核对。F12/F13 已修，但大文件仍受 64MB 默认上限约束、只按小探针实测。
 
 ## 常用调用
 
@@ -39,7 +39,7 @@ $trainingPython = "<PYTHON_EXECUTABLE>"
 4. 汇总 `workflow.json`，在线回归同时读 `report.json`、`report.md` 和 `cases.csv`。分别报告代码验收、离线就绪、本次真实传输结果、失败/阻塞/跳过及未测试事项。
 5. 通过后才能按版本、哈希证据审查新次序表进入长期库的事宜，当前不自动合并数据库。验收不设置站点数量门槛。
 
-退出码 0 表示所选操作成功，7 表示测试或传输已执行但有失败，3 表示准备/输入/依赖错误；参数解析错误为 2。局部自测或传输成功时 `product_release_approved` 仍为 false。当前 acceptance 在 230/230、12/12、6/6 全部通过时返回 0；裁剪套件或分母不一致返回 8（`incomplete`），阶段失败返回 7，两种情况都不会批准发布。
+退出码 0 表示所选操作成功，7 表示测试或传输已执行但有失败，3 表示准备/输入/依赖错误；参数解析错误为 2。局部自测或传输成功时 `product_release_approved` 仍为 false。当前 acceptance 在 236/236、12/12、6/6 全部通过时返回 0；裁剪套件或分母不一致返回 8（`incomplete`），阶段失败返回 7，两种情况都不会批准发布。
 
 ## Skill 调用
 
