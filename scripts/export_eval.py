@@ -502,8 +502,12 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
                 "source_row": row["_source_row"],
                 # T21（F-R7-03）：有直链证据就原样带出（L3-F 必须有，已在 build_rows 断言）
                 **({"direct_fetch": row["_direct_fetch"]} if row["_direct_fetch"] else {}),
+                # T22（F-R7-10）：`detail.note` 以前只写进 checkpoint，eval.json 永远看不到，
+                # 结论理由只能回批次文件里翻。现在原样带出，并把三个标记并进同一串；
+                # 没有 note 时是空串（字段本身始终存在，下游不用判 key 是否存在）。
                 "note": "；".join(
                     part for part in (
+                        row.get("_note") or "",
                         "evidence_missing=true" if row.get("_evidence_missing") else "",
                         "shadow_possible=true" if row.get("_shadow_possible") else "",
                         "entry_unobserved=true" if row.get("_entry_unobserved") else "",

@@ -320,6 +320,26 @@ function sbNearFile(el) {
     return false;
   } catch (e) { return false; }
 }
+function sbNearFileGeom(el) {
+  // T22（F-R7-07）：几何邻近。容器判据（父/祖父里有文件框）抓不到「跨容器但视觉
+  // 上就贴在文件框下面」的布局，执行期护栏一直用的是坐标判定，两边口径必须一致，
+  // 否则规划放行、执行拒点（securetransfer 的 Send files 就在上传卡片下方）。
+  // 阈值 300/600px 与 training/submit_policy.py 的 NEAR_TOP_PX/NEAR_LEFT_PX 对齐；
+  // position:fixed 的浮标是视口级装饰，不算邻近（sharebeam 的 #sgBtn）。
+  try {
+    const style = (window.getComputedStyle && el.nodeType === 1) ? window.getComputedStyle(el) : null;
+    if (style && style.position === 'fixed') return false;
+    const r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+    if (!r || (!r.width && !r.height)) return false;
+    const files = document.querySelectorAll('input[type="file"]');
+    for (let i = 0; i < files.length; i++) {
+      const fr = files[i].getBoundingClientRect ? files[i].getBoundingClientRect() : null;
+      if (!fr) continue;
+      if (Math.abs(r.top - fr.top) < 300 && Math.abs(r.left - fr.left) < 600) return true;
+    }
+    return false;
+  } catch (e) { return false; }
+}
 function sbInDialog(el) {
   // F-08-05：对话框与 cookie banner 里的「Continue / Accept」是同意按钮，不是提交。
   let node = el;
@@ -379,6 +399,9 @@ function sbDescribe(el, root, shadowHost) {
     region: sbRegion(el),
     in_form: !!(el.closest && el.closest('form')),
     near_file: sbNearFile(el),
+    // T22（F-R7-07）：几何邻近单独采一份，交给 submit_policy.can_submit 与容器判据
+    // 取「或」——规划期与执行期都用这一对字段，不再各写一套。
+    near_file_geom: sbNearFileGeom(el),
     in_dialog: sbInDialog(el),
     // T17：表单归属——同一页可能有联系/反馈表单，它们的 submit 不是上传提交。
     // 这里把「所属 form 里有几个 file input」一并采回来，规划期与执行期共用。
@@ -1285,6 +1308,8 @@ def _to_control(raw: dict) -> ControlInfo:
             "region": raw.get("region", ""),
             "in_form": bool(raw.get("in_form", False)),
             "near_file": bool(raw.get("near_file", False)),
+            # T22（F-R7-07）：几何邻近（300/600px，fixed 除外）——与 near_file 取或
+            "near_file_geom": bool(raw.get("near_file_geom", False)),
             "in_dialog": bool(raw.get("in_dialog", False)),
             # T17：表单归属（见 analyzer._pick_submit）
             "form_has_file": int(raw.get("form_has_file") or 0),

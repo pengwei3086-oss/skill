@@ -31,6 +31,7 @@ from training.browser import PageSnapshot
 from training.budget import get_budget
 from training.config import CONFIG
 from training.models import Condition, OperationSequence, OperationStep
+from training.submit_policy import REASON_FORM_MISMATCH, can_submit_control
 from training.plan_validator import (
     CandidateSet,
     PlanPolicy,
@@ -283,12 +284,15 @@ def _entry_condition(
     （挂到 DOM 即成立），可见/隐藏都算。
     """
     timeout = int(timeout_ms or _entry_timeout_ms())
-    file_input = next((c for c in candidates.file_inputs() if c.control.visible), None)
+    # T22（F-R7-09）：**文件框一律 element_present**，不再看快照的 visible。
+    # wdfiles.ru 的 `#add_files_btn` 被自定义按钮盖住，快照判成可见 → 入口等
+    # `element_visible` 等满 45s 也没结果；而 set_input_files 本来就不要求可见。
+    # 只有「没有文件框」时才退回可见性/URL 判据。
+    file_input = next((c for c in candidates.file_inputs() if c.control.unique), None)
+    if file_input is None:
+        file_input = next(iter(candidates.file_inputs()), None)
     if file_input:
-        return Condition("element_visible", target=file_input.selector, timeout_ms=timeout)
-    hidden_input = next((c for c in candidates.file_inputs()), None)
-    if hidden_input:
-        return Condition("element_present", target=hidden_input.selector, timeout_ms=timeout)
+        return Condition("element_present", target=file_input.selector, timeout_ms=timeout)
     trigger = candidates.best("upload_trigger", "download_trigger", "submit")
     if trigger:
         return Condition("element_visible", target=trigger.selector, timeout_ms=timeout)
@@ -654,7 +658,7 @@ def _shadow_possible(snapshot) -> list[str]:
     return _scan_snapshot(snapshot)[1]
 
 
-def _pick_submit(candidates: CandidateSet):
+def _pick_submit(candidates: CandidateSet, rejected: list | None = None):
     """挑提交按钮。
 
     只接受 button / input[type=submit|button]：``<a>`` 多半是导航或营销链接，
@@ -714,20 +718,21 @@ def _pick_submit(candidates: CandidateSet):
         # T17：联系/反馈/订阅/登录类表单的 submit —— 提交的是别的东西
         if _is_contact_like(candidate):
             continue
-        # T17：表单归属。同一页可能有联系/反馈表单，它们的 submit 也长着
-        # `type=submit`；判据是「这个控件所属的 form 里有没有文件框」。
-        # 在 form 内：必须 form_has_file>0；不在 form 内：必须紧邻文件框。
-        form_has_file = int(control.extra.get("form_has_file") or 0)
-        if control.extra.get("in_form"):
-            if form_has_file <= 0:
-                continue
-        elif not control.extra.get("near_file"):
+        # T17 / T22：表单归属。同一页可能有联系/反馈表单，它们的 submit 也长着
+        # `type=submit`；判据与执行期护栏、重观察**共用** submit_policy.can_submit：
+        # 「所属 form 里有文件框」或「不在 form 内但容器/几何邻近文件框」。
+        # 不满足就**不当提交**——否则规划放行、执行必撞 SUBMIT_FORM_MISMATCH。
+        ok, why = can_submit_control(control)
+        if not ok:
+            if rejected is not None:
+                rejected.append({"selector": control.selector, "reason": why})
             continue
         pool.append(candidate)
     if not pool:
         return None
     for candidate in pool:
-        if candidate.control.extra.get("in_form") or candidate.control.extra.get("near_file"):
+        extra = candidate.control.extra
+        if extra.get("in_form") or extra.get("near_file") or extra.get("near_file_geom"):
             return candidate
     return pool[0] if len(pool) == 1 else None
 
@@ -758,7 +763,9 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
             continue
         if control.extra.get("in_dialog"):
             continue
-        if not (control.extra.get("in_form") or control.extra.get("near_file")):
+        # T22：与 _pick_submit / 执行期护栏同一判据（启动按钮点下去同样受护栏管辖）
+        start_ok, _start_why = can_submit_control(control)
+        if not start_ok:
             continue
         if _in_chrome(candidate):
             continue
@@ -789,13 +796,11 @@ def _pick_start_button(candidates: CandidateSet, file_input=None):
         # T17：联系/反馈类表单的按钮不点；form 里没有文件框的也不点
         if _is_contact_like(candidate):
             continue
-        if control.extra.get("in_form") and int(control.extra.get("form_has_file") or 0) <= 0:
-            continue
         hits = [word for word in _START_WORDS if word in text]
         if not hits:
             continue
         score = 1.0 + 0.5 * len(hits)
-        if control.extra.get("near_file"):
+        if control.extra.get("near_file") or control.extra.get("near_file_geom"):
             score += 3.0
         if control.extra.get("in_form"):
             score += 2.0
@@ -995,8 +1000,17 @@ def _rule_upload_steps(
         )
     ]
 
-    submit = _pick_submit(candidates)
+    # T22（F-R7-07）：被 can_submit 拒掉的候选留痕——策略落 none 时，
+    # `submit_rejected=FORM_MISMATCH_RISK` 说明「页面上有像提交的控件，但判据不让点」，
+    # 而不是「站点没有提交控件」（后者是 NO_SUBMIT_CONTROL）。
+    submit_rejected: list = []
+    submit = _pick_submit(candidates, submit_rejected)
     details: dict = {"appeared_after_select": False}
+    if submit_rejected:
+        details["submit_rejected"] = (
+            submit_rejected[0]["reason"] or REASON_FORM_MISMATCH
+        )
+        details["submit_rejected_controls"] = submit_rejected[:3]
 
     # 可选探索：选中文件后重新观察，捕捉「选择后才出现」的提交按钮
     if explore and session is not None and test_file:
@@ -1013,9 +1027,23 @@ def _rule_upload_steps(
                     and ("submit" in c.roles or "upload_trigger" in c.roles)
                 ]
                 if fresh:
-                    submit = fresh[0]
-                    details["appeared_after_select"] = True
-                    details["appeared"] = submit.label
+                    # T22：探索出来的控件同样要过 can_submit，不能让「选后才出现」绕过护栏
+                    picked = None
+                    for candidate in fresh:
+                        ok, why = can_submit_control(candidate.control)
+                        if ok:
+                            picked = candidate
+                            break
+                        submit_rejected.append({"selector": candidate.selector, "reason": why})
+                    if picked is None:
+                        details["submit_rejected"] = (
+                            submit_rejected[0]["reason"] if submit_rejected else REASON_FORM_MISMATCH
+                        )
+                        details["submit_rejected_controls"] = submit_rejected[:3]
+                    else:
+                        submit = picked
+                        details["appeared_after_select"] = True
+                        details["appeared"] = submit.label
 
     if submit is not None:
         submit_text, is_guard = _submit_text(submit)

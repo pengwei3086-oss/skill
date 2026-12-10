@@ -518,6 +518,11 @@ def _open_or_resume_batch(
             "interval": args.delay,
             "concurrency": getattr(args, "concurrency", 1),
             "llm_max_calls": getattr(args, "llm_max_calls", 0) or CONFIG.get("llm_max_calls") or 0,
+            # T22（F-R7-06）：生效超时写进批次 options，报告不必再靠命令行复述
+            "effective_nav_ms": CONFIG.get("effective_nav_ms"),
+            "effective_page_ms": CONFIG.get("effective_page_ms"),
+            "effective_link_ms": CONFIG.get("effective_link_ms"),
+            "effective_download_ms": CONFIG.get("effective_download_ms"),
         }
     )
 
@@ -810,6 +815,45 @@ def _artifact_reusable(manager, artifact: dict, service: dict) -> tuple[bool, st
     return False, "NO_FILE_EVIDENCE"
 
 
+def _detail_from_upload(base: dict, up: dict) -> dict:
+    """把上传结果的页面语言与生成来源并入 detail，供批次统计拆分。
+
+    plan 批次用 ``observation.detected_language`` / ``upload.source``；
+    full 批次此前两者都缺，整批被统计成 unknown。
+    """
+    observation = up.get("observation") or {}
+    sequence = up.get("sequence") or {}
+    out = dict(base)
+    language = observation.get("detected_language") or ""
+    if language:
+        out["language"] = language
+        out["observation"] = {**(out.get("observation") or {}),
+                              "language": language,
+                              "lang": observation.get("lang", "")}
+    if sequence:
+        out["upload"] = {
+            **(out.get("upload") or {}),
+            "source": sequence.get("source", ""),
+            "steps": sequence.get("steps", 0),
+            "version": sequence.get("version", 0),
+            "save_action": sequence.get("save_action", ""),
+        }
+    # F-08-04：规划期判断随上传结果一起进 batch item detail（run_summary 同源）
+    planning = up.get("planning") or {}
+    if planning:
+        out["planning"] = planning
+    # F-08-11 / F-08-09：分享页探测结论与登录模态证据也带进批次明细
+    if up.get("share_probe"):
+        out["share_probe"] = up["share_probe"]
+    if up.get("login_modal"):
+        out["login_modal"] = up["login_modal"]
+    # T22（F-R7-08）：重观察记录也进批次明细，导出/报告可以直接引用
+    reobserve = (up.get("execution") or {}).get("reobserve") or up.get("reobserve")
+    if reobserve:
+        out["reobserve"] = reobserve
+    return out
+
+
 def run_batch_full(args: argparse.Namespace) -> int:
     """批量完整训练：上传 + 下载校验；每站/每阶段写检查点。"""
     from training.executor import train_download, train_upload
@@ -853,40 +897,6 @@ def run_batch_full(args: argparse.Namespace) -> int:
         sequence = store.get_sequence(sequence_id) if sequence_id else None
         source = getattr(sequence, "source", "") if sequence else ""
         return {"upload": {"source": source, "reused_from_run": run.get("run_id", "")}}
-
-    def _detail_from_upload(base: dict, up: dict) -> dict:
-        """把上传结果的页面语言与生成来源并入 detail，供批次统计拆分。
-
-        plan 批次用 ``observation.detected_language`` / ``upload.source``；
-        full 批次此前两者都缺，整批被统计成 unknown。
-        """
-        observation = up.get("observation") or {}
-        sequence = up.get("sequence") or {}
-        out = dict(base)
-        language = observation.get("detected_language") or ""
-        if language:
-            out["language"] = language
-            out["observation"] = {**(out.get("observation") or {}),
-                                  "language": language,
-                                  "lang": observation.get("lang", "")}
-        if sequence:
-            out["upload"] = {
-                **(out.get("upload") or {}),
-                "source": sequence.get("source", ""),
-                "steps": sequence.get("steps", 0),
-                "version": sequence.get("version", 0),
-                "save_action": sequence.get("save_action", ""),
-            }
-        # F-08-04：规划期判断随上传结果一起进 batch item detail（run_summary 同源）
-        planning = up.get("planning") or {}
-        if planning:
-            out["planning"] = planning
-        # F-08-11 / F-08-09：分享页探测结论与登录模态证据也带进批次明细
-        if up.get("share_probe"):
-            out["share_probe"] = up["share_probe"]
-        if up.get("login_modal"):
-            out["login_modal"] = up["login_modal"]
-        return out
 
     def work(item: dict, attempt: int, manager) -> dict:
         service = service_map.get(item["entry_url"]) or {
@@ -2016,13 +2026,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--link-timeout",
         type=float,
         default=30.0,
-        help="上传后等待分享链接出现的秒数，默认 30",
+        help="上传后等待分享链接出现（秒，默认 30）；>600 按毫秒解释",
     )
     parser.add_argument(
         "--download-timeout",
         type=float,
         default=60.0,
-        help="下载动作/分享页导航的超时秒数，默认 60",
+        help="下载动作/分享页导航的超时（秒，默认 60）；>600 按毫秒解释",
     )
     parser.add_argument(
         "--artifact-id",
@@ -2098,11 +2108,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="恢复时连已完成项也重跑")
     parser.add_argument(
         "--page-timeout", type=float, default=0.0,
-        help="页面默认超时秒数（0=用配置值）；批量时对所有站点生效",
+        help="页面默认超时（**秒**，0=用配置值 8s）；批量时对所有站点生效；>600 按毫秒解释",
     )
     parser.add_argument(
         "--nav-timeout", type=float, default=0.0,
-        help="导航超时秒数（0=用配置值 12s）；站点响应慢时调大",
+        help="导航超时（**秒**，0=用配置值 12s）；站点响应慢时调大；>600 按毫秒解释",
     )
     # ---- Step8 第二阶段：并发、日志、模型预算 ----
     parser.add_argument(
@@ -2125,15 +2135,62 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+#: T22（F-R7-06）：四个超时参数的默认单位是**秒**；超过这个数就按毫秒解释并告警。
+#: 起因：R7 重测按协议里的 `--nav-timeout 45000 --page-timeout 25000` 传参，被当成
+#: 45000 秒（12.5 小时）→ plan 校验器判「单步/累计超时越界」，23 站全部 INVALID_PLAN。
+TIMEOUT_MS_HINT_ABOVE = 600
+
+
+def _normalize_timeout(args, attr: str, flag: str) -> None:
+    """把「误按毫秒传」的值折回秒，并告警（不静默接受，也不直接失败）。"""
+    value = float(getattr(args, attr, 0) or 0)
+    if value > TIMEOUT_MS_HINT_ABOVE:
+        setattr(args, attr, value / 1000.0)
+        print(
+            f"[警告] {flag} {value:g} 大于 {TIMEOUT_MS_HINT_ABOVE}，按**毫秒**解释为 "
+            f"{int(value)}ms（该参数默认单位是秒；建议直接写 {value / 1000:g}）",
+            file=sys.stderr,
+        )
+
+
+def _apply_timeouts(args) -> dict:
+    """T22（F-R7-06）：归一化四个超时参数、写进 CONFIG，并打印生效值。
+
+    返回 ``{effective_nav_ms, effective_page_ms, effective_link_ms, effective_download_ms}``。
+    单独成函数是为了让 check_t22 能直接断言「45000 → 45000ms + 告警」，
+    不用真跑一次批次。
+    """
+    for attr, flag in (
+        ("nav_timeout", "--nav-timeout"),
+        ("page_timeout", "--page-timeout"),
+        ("link_timeout", "--link-timeout"),
+        ("download_timeout", "--download-timeout"),
+    ):
+        _normalize_timeout(args, attr, flag)
+    if getattr(args, "page_timeout", 0) and args.page_timeout > 0:
+        CONFIG["page_timeout_ms"] = int(args.page_timeout * 1000)
+    if getattr(args, "nav_timeout", 0) and args.nav_timeout > 0:
+        CONFIG["nav_timeout_ms"] = int(args.nav_timeout * 1000)
+    effective = {
+        "effective_nav_ms": int(CONFIG.get("nav_timeout_ms", 12000) or 0),
+        "effective_page_ms": int(CONFIG.get("page_timeout_ms", 8000) or 0),
+        "effective_link_ms": int((args.link_timeout or 0) * 1000),
+        "effective_download_ms": int((args.download_timeout or 0) * 1000),
+    }
+    CONFIG.update(effective)
+    print(
+        "[超时] nav={effective_nav_ms}ms page={effective_page_ms}ms "
+        "link={effective_link_ms}ms download={effective_download_ms}ms".format(**effective)
+    )
+    return effective
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.headed:
         CONFIG["headless"] = False
-    if args.page_timeout and args.page_timeout > 0:
-        CONFIG["page_timeout_ms"] = int(args.page_timeout * 1000)
-    if args.nav_timeout and args.nav_timeout > 0:
-        CONFIG["nav_timeout_ms"] = int(args.nav_timeout * 1000)
+    _effective = _apply_timeouts(args)
 
     # 任一筛选/恢复参数都隐含批次模式；批次目前只支持 plan/full
     if args.resume or args.only or args.only_file or args.only_failed or args.skip_recent > 0:

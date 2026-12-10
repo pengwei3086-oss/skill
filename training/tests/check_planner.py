@@ -99,7 +99,11 @@ def case_rule_simple(manager: SessionManager, base: str) -> str:
         assert actions[0] == "navigate", actions
         assert "upload_file" in actions, actions
         assert "extract_link" in actions, actions
-        assert steps[0].expected is not None and steps[0].expected.type == "element_visible"
+        # T22（F-R7-09）：入口条件对**文件框**一律 element_present（不论快照可见性）——
+        # set_input_files 不要求可见，`wdfiles.ru` 的「可见但被盖住」正是不该等 visible 的反例。
+        # 这是规则变更（不是放宽断言）：隐藏文件框由 check_t22 单独覆盖。
+        assert steps[0].expected is not None and steps[0].expected.type == "element_present", \
+            steps[0].expected.type if steps[0].expected else None
         assert all(s.timeout_ms > 0 for s in steps), [(s.step, s.timeout_ms) for s in steps]
         assert outcome.seq.variables and "SHARE_URL" in outcome.seq.variables, outcome.seq.variables
         return "步骤: " + " → ".join(actions)

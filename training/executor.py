@@ -51,6 +51,7 @@ from training.models import (
     OperationStep,
     render,
 )
+from training.submit_policy import can_submit
 
 #: 测试文件前缀；文件名里带时间戳与随机标识，便于在分享页上核对
 TEST_FILE_PREFIX = "trainprobe"
@@ -1721,15 +1722,37 @@ _JS_SUBMIT_FORM = r"""(el) => {
       form_action: form.getAttribute('action') || ''
     };
   }
-  let near = false;
+  // T22（F-R7-07）：无 form 时判「邻近文件框」有两种口径，全部交给
+  // submit_policy.can_submit 取或——容器邻近（父/祖父里有文件框，同 sbNearFile）
+  // 与几何邻近（300/600px）。此前执行期只算几何，规划期只算容器，两边口径不同，
+  // 才会出现「规划放行、执行拒点」。
+  const style = (window.getComputedStyle) ? window.getComputedStyle(el) : null;
+  const fixed = !!(style && style.position === 'fixed');
+  let near_container = false;
+  let near_geom = false;
   try {
-    const r = el.getBoundingClientRect();
-    for (const f of files) {
-      const fr = f.getBoundingClientRect();
-      if (Math.abs(r.top - fr.top) < 300 && Math.abs(r.left - fr.left) < 600) { near = true; break; }
+    if (!fixed && el.parentElement) {
+      let anc = el.parentElement;
+      for (let depth = 0; anc && depth < 2; depth++) {
+        if (anc.querySelector && anc.querySelector('input[type="file"]')) {
+          if (anc !== document.body && anc !== document.documentElement) { near_container = true; }
+          else if (anc.querySelector(':scope > input[type="file"]')) { near_container = true; }
+          break;
+        }
+        anc = anc.parentElement;
+      }
+    }
+  } catch (e) { near_container = false; }
+  try {
+    if (!fixed) {
+      const r = el.getBoundingClientRect();
+      for (const f of files) {
+        const fr = f.getBoundingClientRect();
+        if (Math.abs(r.top - fr.top) < 300 && Math.abs(r.left - fr.left) < 600) { near_geom = true; break; }
+      }
     }
   } catch (e) { /* 布局取不到就当不邻近，走拒点 */ }
-  return {has_form: false, form_has_file: 0, near_file: near};
+  return {has_form: false, form_has_file: 0, near_file: near_container, near_geom: near_geom};
 }"""
 
 
@@ -1752,9 +1775,14 @@ def check_submit_form(session, selector: str, frame: str = "") -> dict:
 
 
 def _submit_form_ok(result: dict) -> bool:
-    if result.get("has_form"):
-        return int(result.get("form_has_file") or 0) > 0
-    return bool(result.get("near_file"))
+    """T22（F-R7-07）：与规划期、重观察共用 ``submit_policy.can_submit``。"""
+    ok, _reason = can_submit(
+        has_form=bool(result.get("has_form")),
+        form_has_file=int(result.get("form_has_file") or 0),
+        near_file=bool(result.get("near_file")),
+        near_geom=bool(result.get("near_geom")),
+    )
+    return ok
 
 
 def _submit_form_error(result: dict, selector: str) -> Exception:
@@ -1763,7 +1791,8 @@ def _submit_form_error(result: dict, selector: str) -> Exception:
     elif result.get("has_form"):
         detail = f"所属表单（id={result.get('form_id') or '-'}）里有 0 个文件输入框"
     else:
-        detail = "控件不在任何表单内，也不紧邻文件输入框"
+        detail = ("控件不在任何表单内，也不紧邻文件输入框"
+                  "（容器邻近=false、几何邻近=false）")
     err = TrainingError(
         f"提交控件 {selector} 与文件上传表单不匹配（{detail}），已停止执行，未点击",
         "计划里的提交按钮不属于含文件框的表单（可能是联系/反馈表单）；R7 护栏拒绝点击",
@@ -2206,6 +2235,10 @@ def _flush_execution(
         payload["error_code"] = result.error_code
         payload["error"] = result.error
         payload["finished_at"] = result.finished_at
+        # T22（F-R7-08）：重观察是执行期真实发生过的动作，必须留痕。
+        # 旧实现只把它放在内存里的 ExecutionResult 上，证据文件/批次明细都看不到，
+        # R7 重测时只能靠手工复跑猜「到底有没有重观察」。
+        payload["reobserve"] = dict(result.reobserve or {})
     path = directory / "execution.json"
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
