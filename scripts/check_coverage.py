@@ -166,16 +166,19 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     missing, duplicates, conflicts = analyse(rows)
-    out = write_coverage(rows, Path(args.out))
+    # T21（F-R7-04）：coverage.csv 本身按 seq 唯一——同一站被后一批重测时，
+    # 表里必须只剩**最近一批**的结论（R7 覆盖 R6）。旧实现把复测行也写进去，
+    # 下游按 seq 一读就会拿到两行、甚至拿到旧的 L1。
+    unique = unique_rows(rows)
+    out = write_coverage(unique, Path(args.out))
 
     top = max(row["seq"] for row in rows)
     batches = list(dict.fromkeys(row["batch"] for row in rows))
-    print(f"[完成] {len(rows)} 行 / {len(batches)} 批 → {out}")
+    print(f"[完成] {len(rows)} 行 / {len(batches)} 批 → {out}（按 seq 去重后 {len(unique)} 行）")
     print(f"[批次] {'、'.join(batches)}")
     print(f"[覆盖] 序号 1..{top}；缺号 {len(missing)} 个 {missing[:10]}")
 
     # T16：两套计数。批次行数会把复测算两次，跨批汇总只认 unique_seq 这一套。
-    unique = unique_rows(rows)
     batch_counts = _level_counts(rows)
     unique_counts = _level_counts(unique)
     print(f"[计数] batch_rows={len(rows)} level={batch_counts}")

@@ -21,6 +21,7 @@ import json
 import sys
 import tempfile
 import traceback
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -128,8 +129,11 @@ def case_selection_filters(tmp: Path) -> str:
     sid = store.upsert_service({"url": "https://a.example.com", "domain": "a.example.com"})
     conn = store.connect()
     try:
+        # T21b：不能写死日期——2026-12-03 一旦超过 skip_recent_days=7 的窗口，
+        # 这条用例就会从「应跳过」变成「不跳过」，门禁随日历变红。改成相对时间。
+        recent = (datetime.now() - timedelta(days=3)).isoformat(timespec="seconds")
         conn.execute("UPDATE services SET last_verified_at=? WHERE service_id=?",
-                     ("2026-12-03T10:00:00", sid))
+                     (recent, sid))
     finally:
         conn.close()
     selected, skipped, meta = select_for_batch(

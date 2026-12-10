@@ -957,6 +957,8 @@ def run_batch_full(args: argparse.Namespace) -> int:
             manager=manager, store=store, planner=planner, run_dir=run_dir,
             output_dir=run_dir.parent.parent,
             link_timeout_ms=int(args.link_timeout * 1000),
+            # T21：full 批次允许「选完文件后重观察一次」再挑提交（只观察，不二次选文件）
+            allow_reobserve=True,
         )
         # 语言/来源随上传结果一起写进 detail；后面的成功/失败分支都复用这份 detail
         detail = _detail_from_upload(detail, up)
@@ -1477,6 +1479,8 @@ def run_execute(args: argparse.Namespace, with_download: bool = False) -> int:
                 output_dir=output_dir,
                 entry_url=service.get("url", ""),
                 link_timeout_ms=int(args.link_timeout * 1000),
+                # T21：只有 full（上传+下载）才允许重观察提交；execute 保持原样
+                allow_reobserve=with_download,
             )
             if with_download:
                 if r.get("artifact_id"):

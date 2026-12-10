@@ -1044,8 +1044,9 @@ class BrowserSession:
     ) -> bool:
         """等待一个结构化条件成立；超时抛 ConditionTimeout。
 
-        支持：element_visible / element_hidden / element_enabled / url_changed /
-        url_matches / text_visible / text_absent / value_equals / download_started。
+        支持：element_visible / element_hidden / element_present / element_enabled /
+        url_changed / url_matches / text_visible / text_absent / value_equals /
+        download_started。
         其余（link_found、file_exists、hash_matches）属于执行器语义，这里明确拒绝。
         """
         if condition is None:
@@ -1059,6 +1060,9 @@ class BrowserSession:
                 target_frame.locator(condition.target).first.wait_for(state="visible", timeout=timeout)
             elif ctype == "element_hidden":
                 target_frame.locator(condition.target).first.wait_for(state="hidden", timeout=timeout)
+            elif ctype == "element_present":
+                # T21（F-R7-01）：只要挂到 DOM 就算成立，可见/隐藏都可以。
+                target_frame.locator(condition.target).first.wait_for(state="attached", timeout=timeout)
             elif ctype == "element_enabled":
                 self._wait_until(
                     lambda: self._is_enabled(condition.target, frame), timeout,

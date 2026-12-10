@@ -64,7 +64,10 @@ COLUMNS = (
 #: 全量台账的数据行数（协议 §1）。行数等于这个值时，额外断言序号必须是 1..156。
 FULL_ROWS = 156
 
-LEVELS = ("L0", "L1", "L2", "L2+", "L3-T", "L3-F", "L3-D", "BLOCKED", "P2P", "ENV", "TOOL")
+LEVELS = ("L0", "L1", "L2", "L2+", "L3-T", "L3-F", "L3-D", "BLOCKED", "P2P", "ENV", "TOOL",
+          # T21（F-R7-04）：被选进批次但没执行到的 target。必须显式落这个 level，
+          # 不能让 coverage 里继续沿用上一批的 L1（那等于把「没跑」写成「有入口」）。
+          "NOT_EXECUTED")
 
 #: reason 只允许错误码，自由文本进 note（协议 §3）。新增错误码时**先加到这里**。
 REASONS = frozenset({
@@ -332,6 +335,11 @@ def _derive_level(item: dict, result: dict, batch_mode: str) -> str:
     status = str(item.get("status") or result.get("status") or "").lower()
     policy = str(result.get("storage_policy") or detail.get("storage_policy") or "").lower()
 
+    # T21（F-R7-04）：被选中但没执行到的 target（停批/pending/running 中断）。
+    # 先于其它判据，避免落到 L0/TOOL 里被误读成站点结论。
+    if status in ("pending", "running", "queued"):
+        return "NOT_EXECUTED"
+
     if policy == "p2p_sender_online" or code == "P2P_SENDER_ONLINE":
         return "P2P"
     if code in BLOCKED_CODES:
@@ -426,6 +434,9 @@ def build_rows(
             "exit_ip": exit_ip,
             "_domain": str(item.get("domain") or ""),
             "_note": str(detail.get("note") or ""),
+            # T21（F-R7-03）：L3-F 的直链取回证据（链接/字节/sha256/日期）。
+            # 协议 §3 说「原样保留」；旧实现只留在 checkpoint 里，eval.json 看不到。
+            "_direct_fetch": detail.get("direct_fetch") or result.get("direct_fetch") or {},
             # T16：猜测型证据单独记，只进 JSON note，不参与 level
             "_shadow_possible": _shadow_possible(item, result),
         })
@@ -450,6 +461,12 @@ def build_rows(
             problems.append(f"row {row['row']} level 非法：{row['level']!r}")
         if row["reason"] not in REASONS:
             problems.append(f"row {row['row']} reason 不在枚举内：{row['reason']!r}（先加进 REASONS）")
+        # T21（F-R7-03）：L3-F 的定义就是「无 Cookie 直链取回 + 哈希一致」，
+        # 没有 direct_fetch 就不许落 L3-F——否则下游无法复核这条结论。
+        if row["level"] == "L3-F" and not row["_direct_fetch"]:
+            problems.append(
+                f"row {row['row']} level=L3-F 但缺少 detail.direct_fetch（链接/字节/sha256/日期）"
+            )
     return rows, problems
 
 
@@ -483,6 +500,8 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
                 **{column: row[column] for column in COLUMNS},
                 # T13c：CSV 的 row 是序号，物理行号留在 JSON 里，方便回查 xlsx
                 "source_row": row["_source_row"],
+                # T21（F-R7-03）：有直链证据就原样带出（L3-F 必须有，已在 build_rows 断言）
+                **({"direct_fetch": row["_direct_fetch"]} if row["_direct_fetch"] else {}),
                 "note": "；".join(
                     part for part in (
                         "evidence_missing=true" if row.get("_evidence_missing") else "",

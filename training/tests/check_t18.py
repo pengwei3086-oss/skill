@@ -15,7 +15,7 @@ R6 批 7（只读规划）暴露的三件事：
 覆盖：
 
 1. `#pick-btn`（aria=Add files、text=`+`）不再被选；`#send-btn` 被规划且 `submit_disabled_at_plan=true`；
-2. 隐藏文件框可用：`file_inputs_total=1 / visible=0 / file_input_hidden=true`，导航条件用 `element_hidden`；
+2. 隐藏文件框可用：`file_inputs_total=1 / visible=0 / file_input_hidden=true`，导航条件用 `element_present`（T21 起，可见/隐藏都算）；
 3. 阿语入口链接「أضف ملفات」能被当作入口点进上传页；
 4. 阿语 `#add`「أضف ملفات」不是 submit，「إرسال」才是；
 5. 执行器：提交按钮 600ms 后启用 → 等得到；始终 disabled → `SUBMIT_CONTROL_DISABLED`（不点）；
@@ -190,9 +190,9 @@ def case_hidden_input_planned(manager, base) -> str:
     assert outcome.details.get("file_inputs_visible") == 0, outcome.details
     assert outcome.details.get("file_input_hidden") is True, outcome.details
     expected = outcome.seq.steps[0].expected
-    assert expected is not None and expected.type == "element_hidden", expected
+    assert expected is not None and expected.type == "element_present", expected
     assert snapshot.file_inputs_total == 1 and snapshot.file_inputs_visible == 0
-    return "隐藏文件框照常规划（total=1/visible=0），导航条件用 element_hidden"
+    return "隐藏文件框照常规划（total=1/visible=0），导航条件用 element_present"
 
 
 def case_arabic_entry(manager, base) -> str:

@@ -273,8 +273,9 @@ def case_coverage_two_counts() -> str:
         assert "level={'ENV': 2, 'L1': 3}" in log, log          # 批次行口径
         assert "level={'ENV': 1, 'L1': 3}" in log, log          # 去重口径（seq 3 取最近一批）
         with out.open(encoding="utf-8", newline="") as handle:
-            assert len(list(csv.DictReader(handle))) == 5
-        return "coverage：batch_rows=5 / unique_seq=4，两套 level 计数分开输出"
+            # T21：coverage.csv 按 seq 唯一（复测取最近一批），不再写 5 行明细
+            assert len(list(csv.DictReader(handle))) == 4
+        return "coverage：batch_rows=5 / unique_seq=4，coverage.csv 唯一 4 行"
 
 
 def main() -> int:

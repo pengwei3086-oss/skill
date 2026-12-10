@@ -278,6 +278,34 @@ _EXCLUDE_PATH_WORDS = (
 
 _TRACKER_PARAMS = ("utm_", "gclid", "fbclid", "yclid", "mc_cid", "mc_eid")
 
+#: T21（F-R7-05）：社交平台「分享按钮」的域名。R7-A 的 filexl 抓到的是
+#: ``https://t.me/share/url?url=<真实链接>&text=…``——地址里带文件名，旧规则
+#: 给了它 6 分并当成分享链接，结果下载的是 Telegram 页面。
+_SOCIAL_HOSTS = (
+    "t.me", "telegram.me", "telegram.org", "telegram.dog",
+    "twitter.com", "x.com", "facebook.com", "fb.com", "fb.me",
+    "linkedin.com", "wa.me", "api.whatsapp.com", "whatsapp.com",
+    "reddit.com", "pinterest.com", "tumblr.com", "vk.com", "ok.ru",
+    "threads.net", "bsky.app", "mastodon.social", "getpocket.com",
+    "flipboard.com", "news.ycombinator.com", "buffer.com", "hootsuite.com",
+)
+
+#: T21（F-R7-05）：站点自身「通用页」的最后一段。这些页面在地址栏里长得像
+#: 随机 token（``/dashboard`` 9 个字母），旧规则会当成分享页——kipmi 就是这么
+#: 把 ``/dashboard`` 记成 `share_url` 并通过了校验。
+_GENERIC_SEGMENTS = frozenset({
+    "dashboard", "home", "index", "account", "accounts", "login", "signin",
+    "sign-in", "signup", "sign-up", "register", "profile", "settings",
+    "upload", "uploads", "admin", "logout", "help", "faq", "pricing",
+    "about", "contact", "support", "terms", "privacy", "my", "user", "users",
+    "transfer", "send", "share", "download", "dl",
+})
+
+#: 下载端点：路径里出现这些片段才算「这是取文件的地址」。
+_DOWNLOAD_PATH_RE = re.compile(
+    r"/(?:download|downloads|dl|file|files|share|shares|s|d|f|get|transfer|t)/", re.I
+)
+
 #: 营销/对比/功能页路径：同域、但不是分享落地页（F-07-01）。
 #: 命中这些片段时，只有「token / 文件名」这类分享特征出现在地址里才放行，
 #: 仅凭「最后一段像随机串」不算证据——``/en/compare/filemail`` 就是反例。
@@ -460,6 +488,9 @@ def _exclusion_reason(url: str, entry_url: str, *, token: str = "", filename: st
     if parts.scheme not in ("http", "https"):
         return "非 HTTP(S) 协议"
     host = parts.netloc.lower()
+    # T21（F-R7-05）：社交平台的「分享按钮」不是分享页本身
+    if any(host == h or host.endswith("." + h) for h in _SOCIAL_HOSTS):
+        return "社交/分享按钮域名，不是分享页"
     if any(host == h or host.endswith("." + h) for h in _AD_HOSTS):
         return "广告或统计域名"
     if _same_url(url, entry_url):
@@ -471,18 +502,40 @@ def _exclusion_reason(url: str, entry_url: str, *, token: str = "", filename: st
         return "帮助/条款/账号类页面"
     # F-07-01：/en/compare/filemail、/filemail-alternative 这类营销页会被当成分享页，
     # 进而把站点误判成「需要付费」。除非地址里真的带 token/文件名，否则直接排除。
+    # T21：营销判据放在通用页之前，保留原有归因（/app/download 仍报营销页）。
     if _is_marketing_path(path) and not _has_share_evidence(url, token=token, filename=filename):
         return "营销/对比类页面，不是分享页"
+    if _is_generic_path(path):
+        return "站点通用页面（dashboard/home/account 等），不是分享页"
     if any(key in (parts.query or "").lower() for key in _TRACKER_PARAMS):
         return "带跟踪参数"
     return ""
 
 
+def _is_generic_path(path: str) -> bool:
+    """T21：最后一段是不是站点通用页名（dashboard/home/account/login…）。
+
+    只认**最后一段**：``/s/dashboard-notes`` 这种仍可能是分享页，不能误伤。
+    """
+    last = (path or "").rstrip("/").split("/")[-1].lower()
+    return last in _GENERIC_SEGMENTS or last.split(".")[0] in _GENERIC_SEGMENTS
+
+
 def _strong_signal(url: str, *, token: str, filename: str, source: str) -> bool:
-    """是否存在「这确实是文件链接」的强证据，而不是随便一个站内链接。"""
+    """是否存在「这确实是文件链接」的强证据，而不是随便一个站内链接。
+
+    T21（F-R7-05）：必须命中 **token / 文件名 / 下载端点** 之一；通用页
+    （``/dashboard``）就算最后一段像随机串也不算。社交域名在 ``_exclusion_reason``
+    里已被拒，这里再兜一次底。
+    """
     parts = urlsplit(url)
+    host = parts.netloc.lower()
+    if any(host == h or host.endswith("." + h) for h in _SOCIAL_HOSTS):
+        return False
     path = parts.path or ""
     blob = f"{url} {path}".lower()
+    if _is_generic_path(path):
+        return False
     if _is_marketing_path(path) and not _has_share_evidence(url, token=token, filename=filename):
         # 营销页即使最后一段像随机串（/compare/filemail）也不算强证据。
         return False
@@ -490,18 +543,11 @@ def _strong_signal(url: str, *, token: str, filename: str, source: str) -> bool:
         return True
     if filename and filename.lower() in blob:
         return True
-    if source in ("readonly_input", "clipboard", "data_attr", "page_url"):
-        # 来源本身不是证据：只读框里可能是「Download」文案。仍要求地址本身像分享/文件地址。
-        if _SHARE_PATH_RE.search(path):
-            return True
-        last = path.rstrip("/").split("/")[-1]
-        if len(last) >= 6 and re.fullmatch(r"[A-Za-z0-9_-]{6,}", last):
-            return True
-        return False
-    if _SHARE_PATH_RE.search(path):
+    if _DOWNLOAD_PATH_RE.search(path):
         return True
     last = path.rstrip("/").split("/")[-1]
     if len(last) >= 6 and re.fullmatch(r"[A-Za-z0-9_-]{6,}", last):
+        # token 型路径段（/s/AbC123、/JkKSs9…）——通用页名已在上面排除
         return True
     return False
 
@@ -1471,6 +1517,8 @@ class ExecutionResult:
     finished_at: str = ""
     elapsed_ms: int = 0
     login_modal: dict = field(default_factory=dict)   # F-08-09：命中的登录模态证据
+    #: T21（F-R7-02）：full 模式在选完文件后的一次重观察记录
+    reobserve: dict = field(default_factory=dict)
 
     def failed_step(self) -> StepLog | None:
         return next((s for s in self.steps if not s.ok), None)
@@ -1485,6 +1533,7 @@ class ExecutionResult:
             "finished_at": self.finished_at,
             "elapsed_ms": self.elapsed_ms,
             "login_modal": self.login_modal,
+            **({"reobserve": self.reobserve} if self.reobserve else {}),
             "variables": {k: v for k, v in self.variables.items()},
             "steps": [s.to_dict() for s in self.steps],
         }
@@ -1937,6 +1986,56 @@ def _guard_login_modal(step, log: StepLog, session, evidence_path) -> None:
     raise _auth_required_error(modal)
 
 
+def _submit_control_usable(session, selector: str, frame: str = "") -> tuple[bool, str]:
+    """T21：判断当前提交控件是否「存在 + 启用 + 属于上传表单」。
+
+    只看不点——真正的点击仍交给 ``_dispatch_step`` 里的护栏再核一遍。
+    """
+    enabled = check_submit_enabled(session, selector, frame)
+    if not enabled.get("found"):
+        return False, "missing"
+    if not enabled.get("enabled"):
+        return False, "disabled"
+    form = check_submit_form(session, selector, frame)
+    if not form.get("found"):
+        return False, "missing"
+    if not _submit_form_ok(form):
+        return False, "mismatch"
+    return True, ""
+
+
+def _reobserve_submit(session, step):
+    """T21（F-R7-02）：选完文件后重观察一次，重新挑提交/启动控件。
+
+    约束与 T10 explore 一致：
+    - **只观察**，绝不二次 ``upload_file``（不再选一次文件）；
+    - 一次执行只允许调用一次（调用方用 ``reobserve_used`` 控制）。
+    """
+    from training.analyzer import CandidateSet, _pick_start_button, _pick_submit
+
+    try:
+        snapshot = session.observe(settle=True)
+    except Exception:  # noqa: BLE001 - 重观察失败就沿用原计划，交给护栏报错
+        return None, {}
+    if snapshot is None or getattr(snapshot, "error", ""):
+        return None, {}
+    candidates = CandidateSet.from_snapshot(snapshot, "upload")
+    file_input = next(iter(candidates.file_inputs()), None)
+    for pick in (_pick_submit(candidates), _pick_start_button(candidates, file_input)):
+        if pick is None or pick.selector == step.selector:
+            continue
+        usable, _why = _submit_control_usable(session, pick.selector, pick.frame)
+        if usable:
+            info = {
+                "from": step.selector,
+                "to": pick.selector,
+                "label": (pick.label or "")[:40],
+                "file_inputs": int(getattr(snapshot, "file_inputs_total", 0) or 0),
+            }
+            return pick, info
+    return None, {"from": step.selector, "to": "", "file_inputs": int(getattr(snapshot, "file_inputs_total", 0) or 0)}
+
+
 def execute_sequence(
     sequence: OperationSequence,
     variables: dict,
@@ -1947,6 +2046,7 @@ def execute_sequence(
     evidence_dir: str | Path | None = None,
     run_id: str = "",
     link_timeout_ms: int = DEFAULT_LINK_WAIT_MS,
+    allow_reobserve: bool = False,
 ) -> ExecutionResult:
     """按次序表逐步执行，记录每步耗时与结果。
 
@@ -1976,6 +2076,10 @@ def execute_sequence(
     error_code = ""
     error = ""
     login_modal_seen: dict = {}
+    # T21（F-R7-02）：full 模式选完文件后允许一次重观察（只观察，不二次选文件）
+    file_selected = False
+    reobserve_used = False
+    reobserve_info: dict = {}
 
     for step in sequence.steps:
         log = StepLog(
@@ -1994,10 +2098,31 @@ def execute_sequence(
             log.note = _precheck_step(step, resolved, session)
             # F-08-09：动作之前先看有没有登录模态——有就停在这一步，不点任何东西
             _guard_login_modal(step, log, session, evidence_path)
+            # T21（F-R7-02）：计划里的提交控件不可用（不存在/仍 disabled/不属于上传表单）时，
+            # 在「已经选过文件」之后重观察一次页面，重新挑提交/启动控件。
+            # 只观察，绝不再次 upload_file；一次执行最多重观察一次。
+            if (allow_reobserve and file_selected and not reobserve_used
+                    and _is_submit_click(step)):
+                usable, why = _submit_control_usable(session, step.selector, step.frame)
+                if not usable:
+                    reobserve_used = True
+                    pick, info = _reobserve_submit(session, step)
+                    info.update(reason=why, ok=bool(pick))
+                    reobserve_info = info
+                    if pick is not None:
+                        old = step.selector
+                        step.selector = pick.selector
+                        step.frame = pick.frame or ""
+                        step.control_name = (pick.label or step.control_name)[:40]
+                        log.selector = pick.selector
+                        log.control_name = step.control_name
+                        log.note = (log.note + f"；T21 重观察换控件 {old} → {pick.selector}").strip("；")
             _dispatch_step(
                 step, resolved, session, variables,
                 entry_url=entry_url, test_file=test_file, link_timeout_ms=link_timeout_ms,
             )
+            if step.action == "upload_file":
+                file_selected = True
             if step.expected:
                 try:
                     _verify_expected(
@@ -2045,6 +2170,7 @@ def execute_sequence(
         finished_at=datetime.now().isoformat(timespec="seconds"),
         elapsed_ms=int((time.time() - started) * 1000),
         login_modal=login_modal_seen,
+        reobserve=reobserve_info,
     )
     if evidence_path:
         _flush_execution(evidence_path, sequence, logs, run_id, started_at, result=result)
@@ -2134,6 +2260,7 @@ def train_upload(
     link_timeout_ms: int = DEFAULT_LINK_WAIT_MS,
     share_verify_ms: int = DEFAULT_SHARE_VERIFY_MS,
     run_mode: str = "upload",
+    allow_reobserve: bool = False,
 ) -> dict:
     """对单个站点做一次真实上传训练。
 
@@ -2358,6 +2485,7 @@ def train_upload(
             entry_url=entry, test_file=tf,
             evidence_dir=evidence_dir, run_id=run_id,
             link_timeout_ms=link_timeout_ms,
+            allow_reobserve=allow_reobserve,
         )
         result["execution"] = execution.to_dict()
         _screenshot(session, evidence_dir / "02-after-upload.png")

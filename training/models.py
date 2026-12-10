@@ -120,6 +120,9 @@ CONDITION_TYPES: dict[str, tuple[str, ...]] = {
     "url_matches": ("value",),            # 正则匹配当前 URL
     "element_visible": ("target",),       # 选择器命中且可见
     "element_hidden": ("target",),
+    # T21（F-R7-01）：元素已挂载即可，不论可见/隐藏。用于「隐藏 file input +
+    # 执行期可能把它渲染成可见」的场景——element_hidden 会因为后者永远等不到。
+    "element_present": ("target",),
     "element_enabled": ("target",),       # 可见且未 disabled
     "text_visible": ("value",),           # 页面可见文本包含
     "text_absent": ("value",),
@@ -136,6 +139,7 @@ CONDITION_LABELS: dict[str, str] = {
     "url_matches": "页面地址匹配 {value}",
     "element_visible": "元素可见：{target}",
     "element_hidden": "元素隐藏：{target}",
+    "element_present": "元素已挂载：{target}",
     "element_enabled": "元素可交互：{target}",
     "text_visible": "页面出现文本：{value}",
     "text_absent": "页面不含文本：{value}",

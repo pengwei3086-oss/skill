@@ -106,10 +106,12 @@ def case_overlap_listed() -> str:
         assert "seq 20" in log and "复测" in log, log
         assert "冲突" not in log, log
         rows = _read(out)
-        assert len(rows) == 40, len(rows)          # 明细 40 行（含重复那条）
-        assert len({r["seq"] for r in rows}) == 39, "去重后应是 39 个序号"
+        # T21：coverage.csv 本身按 seq 唯一（后一批覆盖前一批），不再写复测行
+        assert len(rows) == 39, len(rows)
+        assert len({r["seq"] for r in rows}) == 39, "coverage 必须是唯一 seq"
+        assert "batch_rows=40" in log and "unique_seq=39" in log, log
         assert "seq 40" in log, log
-        return "重叠 seq 20 列为复测（明细 40 行、序号去重 39）→ 通过，下一批 40 起"
+        return "重叠 seq 20 列为复测（明细 40 行 / 唯一 39 行），coverage.csv 只留 39 行"
 
 
 def case_gap_fails() -> str:
