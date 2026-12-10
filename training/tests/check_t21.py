@@ -102,7 +102,7 @@ document.getElementById('f').addEventListener('change', function () {
 <title>Dashboard</title></head><body>
 <a href="https://t.me/share/url?url=https%3A%2F%2Fexample.test%2Fs%2FAbC123&amp;text=probe.txt">Telegram</a>
 <a href="/dashboard">Dashboard</a>
-<a href="/s/AbC123">Copy link</a>
+<a href="/s/AbC123xY">Copy link</a>
 </body></html>""",
 }
 
@@ -285,9 +285,10 @@ def case_link_exclusion_rules(manager, base) -> str:
         # /login 既命中账号类词表也命中通用页，两种归因都算排除
         assert "通用页面" in reason or "账号" in reason, (generic, reason)
         assert _strong_signal(generic, token="", filename="probe.txt", source="page_url") is False, generic
-    good = "https://x.test/s/AbC123"
+    good = "https://x.test/s/AbC123xY"
     assert _strong_signal(good, token="", filename="probe.txt", source="page_url") is True, good
-    return "t.me/twitter 判社交；/dashboard /home /account /login 判通用页；/s/<token> 仍算强证据"
+    return ("t.me/twitter 判社交；/dashboard /home /account /login 判通用页；"
+            "/s/AbC123xY（8 位含数字）仍算强证据——T23 起 6 位短码不再算高熵")
 
 
 def case_link_extract_rejects_dashboard(manager, base) -> str:
@@ -296,10 +297,10 @@ def case_link_extract_rejects_dashboard(manager, base) -> str:
     reasons = " ".join(item.get("reason", "") for item in rejected)
     urls = [c.url for c in candidates]
     assert not any("t.me" in u or u.rstrip("/").endswith("/dashboard") for u in urls), urls
-    assert any(u.rstrip("/").endswith("/s/AbC123") for u in urls), urls
+    assert any(u.rstrip("/").endswith("/s/AbC123xY") for u in urls), urls
     assert "社交" in reasons, reasons
     assert "通用页面" in reasons, reasons
-    return "整页采集：t.me 与 /dashboard 被排除，/s/AbC123 保留（不会把 /dashboard 记成功）"
+    return "整页采集：t.me 与 /dashboard 被排除，/s/AbC123xY 保留（不会把 /dashboard 记成功）"
 
 
 # --------------------------------------------------------------------------- #

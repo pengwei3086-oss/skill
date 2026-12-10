@@ -52,6 +52,8 @@ from training.models import (
     render,
 )
 from training.submit_policy import can_submit
+from training.link_policy import installer_reason, share_token_evidence, slug_reason
+from training.auth_policy import classify_auth_signals, collect_auth_signals
 
 #: 测试文件前缀；文件名里带时间戳与随机标识，便于在分享页上核对
 TEST_FILE_PREFIX = "trainprobe"
@@ -508,6 +510,13 @@ def _exclusion_reason(url: str, entry_url: str, *, token: str = "", filename: st
         return "营销/对比类页面，不是分享页"
     if _is_generic_path(path):
         return "站点通用页面（dashboard/home/account 等），不是分享页"
+    # T23（F-R7-11）：文章 slug 与站点安装包都不能冒充分享链接
+    reason = installer_reason(url)
+    if reason:
+        return reason
+    reason = slug_reason(url)
+    if reason:
+        return reason
     if any(key in (parts.query or "").lower() for key in _TRACKER_PARAMS):
         return "带跟踪参数"
     return ""
@@ -525,32 +534,24 @@ def _is_generic_path(path: str) -> bool:
 def _strong_signal(url: str, *, token: str, filename: str, source: str) -> bool:
     """是否存在「这确实是文件链接」的强证据，而不是随便一个站内链接。
 
-    T21（F-R7-05）：必须命中 **token / 文件名 / 下载端点** 之一；通用页
-    （``/dashboard``）就算最后一段像随机串也不算。社交域名在 ``_exclusion_reason``
-    里已被拒，这里再兜一次底。
+    T21：社交域名 / 通用页 / 营销页先排除。
+    T23（F-R7-11）：最后一段「长得像随机串」不再算证据——``how-to``、
+    ``send-files-quickly-between-devices`` 这类文章 slug 正好符合旧规则。
+    现在只认 ``link_policy.share_token_evidence`` 的四种硬证据：测试文件 token、
+    文件名、显式 token/id 参数、≥8 位且含数字的高熵路径段。
     """
     parts = urlsplit(url)
     host = parts.netloc.lower()
     if any(host == h or host.endswith("." + h) for h in _SOCIAL_HOSTS):
         return False
     path = parts.path or ""
-    blob = f"{url} {path}".lower()
     if _is_generic_path(path):
         return False
     if _is_marketing_path(path) and not _has_share_evidence(url, token=token, filename=filename):
-        # 营销页即使最后一段像随机串（/compare/filemail）也不算强证据。
         return False
-    if token and token.lower() in blob:
-        return True
-    if filename and filename.lower() in blob:
-        return True
-    if _DOWNLOAD_PATH_RE.search(path):
-        return True
-    last = path.rstrip("/").split("/")[-1]
-    if len(last) >= 6 and re.fullmatch(r"[A-Za-z0-9_-]{6,}", last):
-        # token 型路径段（/s/AbC123、/JkKSs9…）——通用页名已在上面排除
-        return True
-    return False
+    if installer_reason(url) or slug_reason(url):
+        return False
+    return share_token_evidence(url, token=token, filename=filename)["ok"]
 
 
 def _score_candidate(url: str, *, page_url: str, token: str, filename: str, source: str) -> tuple[int, list[str]]:
@@ -590,6 +591,9 @@ def _score_candidate(url: str, *, page_url: str, token: str, filename: str, sour
     if _is_marketing_path(path):
         score -= 4
         reasons.append("路径像营销/对比页")
+    if installer_reason(url) or slug_reason(url):
+        score -= 5
+        reasons.append("文章 slug/安装包，不是分享链接")
     if score <= 0:
         score = 1
         reasons.append("仅作为弱候选")
@@ -805,6 +809,24 @@ def page_signals(session, snapshot=None) -> dict:
         captcha=bool(data.get("captcha")),
         download_links=data.get("download_links") or [],
     )
+    # T23（F-R7-12）：密码框分「认证型 / 可选 / cookie 横幅」三类。
+    # password 保留「有可见密码框」供 probe_link_policy 记「链接需要密码」；
+    # auth_password 才是登录门槛，只有它进 classify_storage_policy。
+    raw_auth = collect_auth_signals(session)
+    auth = classify_auth_signals(raw_auth)
+    signals.update(
+        password=bool(auth.get("has_visible_password")),
+        auth_password=bool(auth.get("auth_password")),
+        login_modal=bool(auth.get("auth_required")),
+        auth_signals=raw_auth,
+        explicit={
+            "auth_text": auth.get("explicit_auth_text") or "",
+            "paid_text": auth.get("explicit_paid_text") or "",
+            "p2p_text": auth.get("explicit_p2p_text") or "",
+            "body_signals_allowed": bool(auth.get("body_signals_allowed")),
+            "auth_password": bool(auth.get("auth_password")),
+        },
+    )
     return signals
 
 
@@ -822,32 +844,56 @@ def classify_storage_policy(
     text = signals.get("text") or ""
     evidence: list[str] = []
 
-    def hit(words: tuple[str, ...]) -> str:
+    # T23（F-R7-11）：policy 只认**显式信号**。正文里的营销/功能说明词
+    # （「login required」「upgrade to pro」出现在博客文章里）不再改判——
+    # R7 补跑的 snapshare / transfernode 就是被文章正文带偏的。
+    # 没有 explicit 字段时退回 text，保持旧批次/旧测试的判据不变。
+    explicit = signals.get("explicit") or {}
+    # 显式文本来自 DOM，大小写不统一；词表全是小写，先归一
+    auth_text = str(explicit.get("auth_text") or "").lower() if explicit else text
+    paid_text = str(explicit.get("paid_text") or "").lower() if explicit else text
+    password_auth = bool(explicit.get("auth_password")) if explicit else bool(signals.get("password"))
+
+    def hit(words: tuple[str, ...], src: str | None = None) -> str:
+        hay = text if src is None else src
         for word in words:
-            if word in text:
+            if word in hay:
                 evidence.append(word)
                 return word
         return ""
 
-    p2p_word = hit(_P2P_WORDS)
+    # 显式判据存在时 p2p 也只看显式按钮/对话框文本——文章正文里的
+    #「sender must stay online」不该把站点判成 P2P（同 auth/paid 的理由）。
+    # 产品页（标题即门槛词）允许正文信号；文章页只看显式控件文本。
+    body_allowed = bool(explicit.get("body_signals_allowed")) if explicit else True
+    p2p_text = str(explicit.get("p2p_text") or "").lower() if explicit else None
+    if explicit and body_allowed:
+        p2p_text = f"{p2p_text} {text}"
+    p2p_word = hit(_P2P_WORDS, p2p_text)
     if p2p_word:
         return "p2p_sender_online", "", evidence
 
     if has_content_evidence:
         return "anonymous_hosted", "", evidence
 
-    auth_word = hit(_AUTH_WORDS)
-    if signals.get("password") and (auth_word or "log in" in text or "sign in" in text):
+    if explicit and body_allowed:
+        auth_text = f"{auth_text} {text}"
+    auth_word = hit(_AUTH_WORDS, auth_text if explicit else None)
+    if password_auth and (auth_word or "log in" in auth_text or "sign in" in auth_text):
         return "requires_auth", "AUTH_REQUIRED", evidence + ["password input"]
     if auth_word:
         return "requires_auth", "AUTH_REQUIRED", evidence
-    cap_word = hit(_CAPTCHA_WORDS)
+    # 同上：captcha 只认控件信号（iframe/class/data-sitekey），正文里的
+    #「Verify you are human」只是一句功能说明，不能改判。
+    cap_word = hit(_CAPTCHA_WORDS, text if (explicit and body_allowed) else ("" if explicit else None))
     if signals.get("captcha") or cap_word:
         return "captcha_required", "CAPTCHA_REQUIRED", evidence
-    paid_word = hit(_PAID_WORDS)
+    if explicit and body_allowed:
+        paid_text = f"{paid_text} {text}"
+    paid_word = hit(_PAID_WORDS, paid_text if explicit else None)
     if paid_word:
         return "payment_required", "PAYMENT_REQUIRED", evidence
-    paid_match = _PAID_RE.search(text)
+    paid_match = _PAID_RE.search(paid_text)
     if paid_match:
         return "payment_required", "PAYMENT_REQUIRED", [paid_match.group(0)[:60]]
     return "unknown", "", evidence
@@ -1952,46 +1998,28 @@ def _dispatch_step(
     raise UnsupportedScenario(f"执行器不支持动作 {action}", reason="UNKNOWN_ACTION")
 
 
-#: F-08-09：登录/注册模态检测。只认「可见密码框」与「可见对话框里的登录文案」，
-#: 导航栏里的 <a>Sign in</a> 只是普通链接，不构成模态。
-_JS_LOGIN_MODAL = r"""() => {
-  function vis(el) {
-    try {
-      const s = window.getComputedStyle(el);
-      if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
-      const r = el.getBoundingClientRect();
-      return r.width > 2 && r.height > 2;
-    } catch (e) { return false; }
-  }
-  const signIn = /sign\s*in|sign-in|log\s*in|login|sign\s*up|create\s+(a\s+)?(free\s+)?account|register|登录|登入|注册|вход|войти|anmelden|connexion|iniciar sesi/i;
-  const hits = [];
-  const pws = Array.from(document.querySelectorAll('input[type=password]')).filter(vis);
-  if (pws.length) hits.push({kind: 'password_input', text: '', count: pws.length});
-  const modals = Array.from(document.querySelectorAll('[role=dialog], dialog, [role=alertdialog]')).filter(vis);
-  for (const m of modals) {
-    const text = ((m.innerText || '') + ' ' + (m.getAttribute('aria-label') || '')).trim();
-    if (signIn.test(text)) { hits.push({kind: 'dialog', text: text.slice(0, 120)}); break; }
-  }
-  return {found: hits.length > 0, hits: hits};
-}"""
+#: F-08-09 / T23（F-R7-12）：登录模态检测统一由 ``training.auth_policy`` 负责。
+#: 旧规则「只要看见可见密码框就算登录」会把「Set a password (optional)」与
+#: cookie 横幅误判成 AUTH_REQUIRED，丢掉已上传成功的链接。
 
 
 def detect_login_modal(session) -> dict:
-    """检测页面上是否出现了登录/注册模态（F-08-09）。
+    """检测页面上是否真的出现登录/注册模态（F-08-09，T23 收紧）。
 
-    R4 实测：comfyfile 选完文件弹 "Sign In to Upload"，执行器仍按原计划点击，
+    R4 实测：comfyfile 选完文件弹 "Sign In to Upload"，仍按原计划点击，
     最后报成 ``TIMEOUT``——blocked 被写成 failed，报表因此失真。
+    T23：必须同时满足「可见密码框 + 登录文案」或「可见 dialog 含登录文案」；
+    可选密码、cookie 横幅不算。
     """
     try:
-        raw = session.page.evaluate(_JS_LOGIN_MODAL)
+        auth = classify_auth_signals(collect_auth_signals(session))
     except Exception as exc:  # noqa: BLE001 - 检测失败不能阻断执行
         return {"found": False, "hits": [], "summary": "", "error": f"{type(exc).__name__}: {exc}"}
-    hits = list(raw.get("hits") or [])
     summary = "、".join(
         f"{h.get('kind')}{(':' + str(h.get('text'))[:40]) if h.get('text') else ''}"
-        for h in hits
+        for h in auth.get("hits") or []
     )
-    return {"found": bool(raw.get("found")), "hits": hits, "summary": summary}
+    return {**auth, "summary": summary}
 
 
 def _auth_required_error(modal: dict) -> Exception:

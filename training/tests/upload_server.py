@@ -405,7 +405,10 @@ document.getElementById('file').addEventListener('change', function () {
         return self._json({"error": "not found"}, 404)
 
     def _store(self, filename: str, data: bytes) -> str:
-        file_id = uuid.uuid4().hex[:10]
+        # T23：高熵 token 要求「字母+数字」；原来的 hex[:10] 有约 5% 概率
+        # 截出纯数字串，会让分享链接偶发判低熵（门禁随机变红）。
+        # 固定补一个字母前缀，保持随机性又贴近真实站点 token。
+        file_id = "a" + uuid.uuid4().hex[:9]
         UPLOADS[file_id] = {
             "filename": filename,
             "data": data,

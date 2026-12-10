@@ -437,6 +437,10 @@ def build_rows(
             # T21（F-R7-03）：L3-F 的直链取回证据（链接/字节/sha256/日期）。
             # 协议 §3 说「原样保留」；旧实现只留在 checkpoint 里，eval.json 看不到。
             "_direct_fetch": detail.get("direct_fetch") or result.get("direct_fetch") or {},
+            # T23（F-R7-13）：人工复核结论要跟着 eval 走。R7 补跑里 5 站按截图/curl
+            # 改判过，但 detail.adjudicated 只留在 checkpoint，eval.json 看不到是谁、
+            # 依据什么改的。有才写，没有就不写 key。
+            "_adjudicated": detail.get("adjudicated") or result.get("adjudicated") or "",
             # T16：猜测型证据单独记，只进 JSON note，不参与 level
             "_shadow_possible": _shadow_possible(item, result),
         })
@@ -502,6 +506,8 @@ def write_outputs(rows: list[dict], checkpoint: dict, args, out_dir: Path) -> di
                 "source_row": row["_source_row"],
                 # T21（F-R7-03）：有直链证据就原样带出（L3-F 必须有，已在 build_rows 断言）
                 **({"direct_fetch": row["_direct_fetch"]} if row["_direct_fetch"] else {}),
+                # T23（F-R7-13）：人工复核留痕（原样带出，没复核就不写 key）
+                **({"adjudicated": row["_adjudicated"]} if row.get("_adjudicated") else {}),
                 # T22（F-R7-10）：`detail.note` 以前只写进 checkpoint，eval.json 永远看不到，
                 # 结论理由只能回批次文件里翻。现在原样带出，并把三个标记并进同一串；
                 # 没有 note 时是空串（字段本身始终存在，下游不用判 key 是否存在）。

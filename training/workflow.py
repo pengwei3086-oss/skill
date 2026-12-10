@@ -24,10 +24,10 @@ PROJECT = Path(__file__).resolve().parents[1]
 # T07：原七组自测（89 项）+ T01–T05 正反例（42 项）全部进默认门禁。
 SUITES = ("browser", "planner", "executor", "downloader", "replay", "batch", "stats",
           "t01", "t02", "t03", "t04", "t05", "t06", "t08", "t09", "t10", "t11", "t13",
-          "t13c", "t14", "t15", "t16", "t17", "t18", "t19", "t21", "t22")
+          "t13c", "t14", "t15", "t16", "t17", "t18", "t19", "t21", "t22", "t23")
 #: 对外发布分母。增删测试时同步更新这里的数字和 README；不匹配只报“分母不一致”，
 #: 不会把失败改写成通过。
-EXPECTED_TOTALS = {"tests": 263, "contracts": 12, "workflow_tests": 6}
+EXPECTED_TOTALS = {"tests": 275, "contracts": 12, "workflow_tests": 6}
 
 _RAN_RE = re.compile(r"Ran (\d+) tests? in ")
 _RESULT_RE = re.compile(r"结果\]?\s*[:：]?\s*(\d+)/(\d+)\s*通过")
