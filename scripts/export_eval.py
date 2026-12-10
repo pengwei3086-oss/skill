@@ -24,6 +24,7 @@ level 推导（显式 ``detail.level`` / ``item.level`` 优先）：
 | --- | --- |
 | ``storage_policy == p2p_sender_online`` | ``P2P`` |
 | ``AUTH_REQUIRED`` / ``CAPTCHA_REQUIRED`` / ``PAYMENT_REQUIRED`` / status=blocked | ``BLOCKED`` |
+| 挑战页（title 含 ``Just a moment`` / ``Checking your browser`` / ``Перевірка безпеки``，或 403 + Cloudflare 特征；T20） | ``BLOCKED`` + ``CHALLENGE_PAGE`` |
 | ``ENV_FLAKY`` / ``NETWORK_ERROR`` / ``SHARE_LINK_UNREACHABLE`` 或 ``share_probe.env_flaky`` | ``ENV`` |
 | 哈希一致（工具下载；replay 批次记 ``L3-D``） | ``L3-T`` / ``L3-D`` |
 | 分享页校验通过（``share_verified`` 或 ``link_state=ok``） | ``L2+`` |
@@ -88,7 +89,7 @@ REASONS = frozenset({
     # 环境
     "ENV_FLAKY", "NETWORK_ERROR",
     # 阻断
-    "AUTH_REQUIRED", "CAPTCHA_REQUIRED", "PAYMENT_REQUIRED",
+    "AUTH_REQUIRED", "CAPTCHA_REQUIRED", "PAYMENT_REQUIRED", "CHALLENGE_PAGE",
     # 存储形态
     "P2P_SENDER_ONLINE",
     # 下载/哈希
@@ -296,11 +297,57 @@ def _shadow_possible(item: dict, result: dict) -> bool:
     return any(marker in text for marker in _POSSIBLE_MARKERS)
 
 
+#: T20：挑战页 title 片段（小写比对）。这三条是 Cloudflare / 乌克兰反爬网关的
+#: 实际标题（R6 批 7/8 的 up6.cc / veilshare.com / u.ua），旧规则把它们当
+#: `NO_UPLOAD_ENTRY` → L0，等于把「站点挡住了」误读成「站点没入口」。
+_CHALLENGE_TITLES = (
+    "just a moment",
+    "checking your browser",
+    "перевірка безпеки",
+)
+#: 403 + 这些特征才算挑战页；单独 403 不够（可能是站点自己的鉴权）
+_CLOUDFLARE_MARKERS = (
+    "cloudflare", "cf-ray", "cf-browser-verification", "cf_chl_opt",
+    "attention required", "ray id", "__cf_chl_",
+)
+
+
+def _challenge_page(item: dict, result: dict) -> str:
+    """返回挑战页证据串；不是挑战页返回空串。
+
+    只读 checkpoint / run_summary 里已有的字段，不联网、不重新判站点：
+    - title 命中三条之一即成立；
+    - 或 HTTP 403 且文本/响应头带 Cloudflare 特征。
+    """
+    detail = item.get("detail") or {}
+    obs = detail.get("observation") or {}
+    result_obs = result.get("observation") or {}
+    title = str(obs.get("title") or result_obs.get("title") or "")
+    if any(marker in title.lower() for marker in _CHALLENGE_TITLES):
+        return f"title={title[:60]}"
+
+    status = result.get("status_code") or result.get("last_status") or obs.get("status") or 0
+    try:
+        status = int(status)
+    except (TypeError, ValueError):
+        status = 0
+    blob = " ".join(str(x) for x in (
+        result.get("error") or "", item.get("error") or "",
+        result.get("body") or "", obs.get("text") or "",
+        result_obs.get("text") or "",
+    )).lower()
+    if status == 403 and any(marker in blob for marker in _CLOUDFLARE_MARKERS):
+        return "HTTP 403 + Cloudflare 特征"
+    return ""
+
+
 def _derive_reason(item: dict, result: dict) -> str:
     detail = item.get("detail") or {}
     explicit = str(detail.get("reason") or "").upper()
     if explicit:
         return explicit
+    if _challenge_page(item, result):
+        return "CHALLENGE_PAGE"
     code = str(item.get("error_code") or result.get("error_code") or "").upper()
     if code == "NO_UPLOAD_ENTRY":
         # T14 / T15：这个「没有入口」可能是读不到 iframe / shadow root 造成的，
@@ -342,6 +389,9 @@ def _derive_level(item: dict, result: dict, batch_mode: str) -> str:
 
     if policy == "p2p_sender_online" or code == "P2P_SENDER_ONLINE":
         return "P2P"
+    # T20：挑战页先于 L0/NO_UPLOAD_ENTRY 判——站点挡住了爬虫，不是站点没有上传入口。
+    if _challenge_page(item, result):
+        return "BLOCKED"
     if code in BLOCKED_CODES:
         return "BLOCKED"
     if code in ENV_CODES or probe.get("env_flaky"):
